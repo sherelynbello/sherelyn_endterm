@@ -231,8 +231,21 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       }
     }
     void init();
+
+    const syncIfVisible = () => {
+      if (!cancelled && document.visibilityState === "visible") {
+        void loadOverview();
+      }
+    };
+    const interval = setInterval(syncIfVisible, 5000);
+    window.addEventListener("focus", syncIfVisible);
+    document.addEventListener("visibilitychange", syncIfVisible);
+
     return () => {
       cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener("focus", syncIfVisible);
+      document.removeEventListener("visibilitychange", syncIfVisible);
     };
   }, [loadOverview]);
 

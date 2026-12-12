@@ -593,8 +593,67 @@ export default function UniversityPortal({
     }
 
     loadData();
+
+    async function syncEquipmentAndRequests() {
+      if (cancelled || document.visibilityState !== "visible") return;
+      try {
+        const [res, accRes] = await Promise.all([
+          fetch(
+            `/api/equipment/borrow?email=${encodeURIComponent(student.email)}`,
+            { cache: "no-store" }
+          ),
+          fetch(
+            `/api/auth/deactivate?email=${encodeURIComponent(student.email)}`,
+            { cache: "no-store" }
+          ),
+        ]);
+        if (cancelled) return;
+        if (res.ok) {
+          const data = (await res.json()) as {
+            equipment?: EquipmentItem[];
+            requests?: EquipmentRequestItem[];
+            facilityReservations?: Record<
+              string,
+              { startDate: string; dueDate: string; dueTime?: string }
+            >;
+            facilityBookings?: Record<string, FacilityBookingSlot[]>;
+          };
+          if (data.equipment) setEquipment(data.equipment);
+          if (data.requests) setRequests(data.requests);
+          if (data.facilityReservations) {
+            setFacilityReservations(data.facilityReservations);
+          }
+          if (data.facilityBookings) {
+            setFacilityBookings(data.facilityBookings);
+          }
+        }
+        if (accRes.ok) {
+          const accData = (await accRes.json()) as {
+            accountRequest?: AccountActionRequest | null;
+          };
+          if (accData.accountRequest !== undefined) {
+            setAccountRequest(accData.accountRequest);
+          }
+        }
+      } catch {
+        // Ignore transient background sync errors
+      }
+    }
+
+    const interval = setInterval(() => {
+      void syncEquipmentAndRequests();
+    }, 5000);
+    const handleFocusOrVisibility = () => {
+      void syncEquipmentAndRequests();
+    };
+    window.addEventListener("focus", handleFocusOrVisibility);
+    document.addEventListener("visibilitychange", handleFocusOrVisibility);
+
     return () => {
       cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener("focus", handleFocusOrVisibility);
+      document.removeEventListener("visibilitychange", handleFocusOrVisibility);
     };
   }, [student.email]);
 

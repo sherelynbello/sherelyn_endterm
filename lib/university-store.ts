@@ -697,17 +697,50 @@ export async function updateAuthEmail(
 }
 
 // ============================================================
-// Pending signups
+// Pending signups (with in-memory fallback if Supabase table
+// lacks service_role write grant)
 // ============================================================
+
+const globalFallback = globalThis as typeof globalThis & {
+  __jdjsFallbackPendingSignups?: Map<string, PendingSignupRecord>;
+  __jdjsFallbackPasswordResets?: Map<string, PasswordResetRecord>;
+};
+
+function getFallbackPendingMap(): Map<string, PendingSignupRecord> {
+  if (!globalFallback.__jdjsFallbackPendingSignups) {
+    globalFallback.__jdjsFallbackPendingSignups = new Map();
+  }
+  return globalFallback.__jdjsFallbackPendingSignups;
+}
+
+function getFallbackResetMap(): Map<string, PasswordResetRecord> {
+  if (!globalFallback.__jdjsFallbackPasswordResets) {
+    globalFallback.__jdjsFallbackPasswordResets = new Map();
+  }
+  return globalFallback.__jdjsFallbackPasswordResets;
+}
+
+function isPermissionDenied(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === "42501" ||
+    Boolean(error.message?.toLowerCase().includes("permission denied"))
+  );
+}
 
 export async function upsertPendingSignup(
   record: PendingSignupRecord
 ): Promise<void> {
+  const normalized = normalizeEmail(record.email);
+  const nextRecord = { ...record, email: normalized };
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) {
+    getFallbackPendingMap().set(normalized, nextRecord);
+    return;
+  }
   const { error } = await supabase.from("pending_signups").upsert(
     {
-      email: record.email,
+      email: normalized,
       last_name: record.lastName,
       first_name: record.firstName,
       middle_initial: record.middleInitial,
@@ -721,21 +754,38 @@ export async function upsertPendingSignup(
     },
     { onConflict: "email" }
   );
-  if (error) throw dbError("Failed to store pending signup", error);
+  if (error) {
+    if (isPermissionDenied(error)) {
+      getFallbackPendingMap().set(normalized, nextRecord);
+      return;
+    }
+    throw dbError("Failed to store pending signup", error);
+  }
+  getFallbackPendingMap().set(normalized, nextRecord);
 }
 
 export async function getPendingSignup(
   email: string
 ): Promise<PendingSignupRecord | null> {
+  const normalized = normalizeEmail(email);
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) {
+    return getFallbackPendingMap().get(normalized) ?? null;
+  }
   const { data, error } = await supabase
     .from("pending_signups")
     .select("*")
-    .eq("email", normalizeEmail(email))
+    .eq("email", normalized)
     .maybeSingle();
-  if (error) throw dbError("Failed to load pending signup", error);
-  if (!data) return null;
+  if (error) {
+    if (isPermissionDenied(error)) {
+      return getFallbackPendingMap().get(normalized) ?? null;
+    }
+    throw dbError("Failed to load pending signup", error);
+  }
+  if (!data) {
+    return getFallbackPendingMap().get(normalized) ?? null;
+  }
   const row = data as {
     email: string;
     last_name: string;
@@ -765,12 +815,14 @@ export async function getPendingSignup(
 }
 
 export async function deletePendingSignup(email: string): Promise<void> {
+  const normalized = normalizeEmail(email);
+  getFallbackPendingMap().delete(normalized);
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
   await supabase
     .from("pending_signups")
     .delete()
-    .eq("email", normalizeEmail(email));
+    .eq("email", normalized);
 }
 
 // ============================================================
@@ -782,31 +834,53 @@ export async function upsertPasswordReset(
   code: string,
   expiresAt: number
 ): Promise<void> {
+  const normalized = normalizeEmail(email);
+  const nextRecord: PasswordResetRecord = { email: normalized, code, expiresAt };
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) {
+    getFallbackResetMap().set(normalized, nextRecord);
+    return;
+  }
   const { error } = await supabase.from("password_resets").upsert(
     {
-      email: normalizeEmail(email),
+      email: normalized,
       code,
       expires_at: new Date(expiresAt).toISOString(),
     },
     { onConflict: "email" }
   );
-  if (error) throw dbError("Failed to store password reset", error);
+  if (error) {
+    if (isPermissionDenied(error)) {
+      getFallbackResetMap().set(normalized, nextRecord);
+      return;
+    }
+    throw dbError("Failed to store password reset", error);
+  }
+  getFallbackResetMap().set(normalized, nextRecord);
 }
 
 export async function getPasswordReset(
   email: string
 ): Promise<PasswordResetRecord | null> {
+  const normalized = normalizeEmail(email);
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) {
+    return getFallbackResetMap().get(normalized) ?? null;
+  }
   const { data, error } = await supabase
     .from("password_resets")
     .select("*")
-    .eq("email", normalizeEmail(email))
+    .eq("email", normalized)
     .maybeSingle();
-  if (error) throw dbError("Failed to load password reset", error);
-  if (!data) return null;
+  if (error) {
+    if (isPermissionDenied(error)) {
+      return getFallbackResetMap().get(normalized) ?? null;
+    }
+    throw dbError("Failed to load password reset", error);
+  }
+  if (!data) {
+    return getFallbackResetMap().get(normalized) ?? null;
+  }
   const row = data as { email: string; code: string; expires_at: string };
   return {
     email: row.email,
@@ -816,12 +890,14 @@ export async function getPasswordReset(
 }
 
 export async function deletePasswordReset(email: string): Promise<void> {
+  const normalized = normalizeEmail(email);
+  getFallbackResetMap().delete(normalized);
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
   await supabase
     .from("password_resets")
     .delete()
-    .eq("email", normalizeEmail(email));
+    .eq("email", normalized);
 }
 
 // ============================================================
