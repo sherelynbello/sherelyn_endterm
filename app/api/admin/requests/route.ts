@@ -137,7 +137,7 @@ export async function PATCH(request: Request) {
       };
       if (nextStatus === "Approved" && !reqItem.approvedAt) {
         updateFields.approved_at = new Date().toISOString();
-        if (approvedBy) updateFields.approved_by = approvedBy;
+        if (approvedBy) updateFields.approved_by_name = approvedBy;
       }
       if (hasSignedUpload) {
         updateFields.signed_letter_file_name = signedLetterFileName;

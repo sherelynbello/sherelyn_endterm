@@ -10,6 +10,7 @@ import {
   hasPendingAccountRequest,
   listEquipment,
   listRequests,
+  listFacilityBookings,
   normalizeEmail,
   recordAuditLog,
   RequestType,
@@ -37,16 +38,13 @@ interface CancelRequestPayload {
 }
 
 async function getUserPayload(email: string) {
-  const [equipment, allRequests] = await Promise.all([
+  const [equipment, userRequests, bookings] = await Promise.all([
     listEquipment(),
-    listRequests(),
+    listRequests(email),
+    listFacilityBookings(),
   ]);
 
   const sortedEquipment = equipment;
-
-  const userRequests = allRequests
-    .filter((r) => r.email === email)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   const facilityReservations: Record<
     string,
@@ -65,22 +63,19 @@ async function getUserPayload(email: string) {
     }>
   > = {};
 
-  for (const r of allRequests) {
-    if (r.category !== "Campus Facilities") continue;
-    if (r.status === "Pending" || r.status === "Approved") {
-      if (!facilityBookings[r.equipmentId]) {
-        facilityBookings[r.equipmentId] = [];
-      }
-      facilityBookings[r.equipmentId].push({
-        id: r.id,
-        startDate: r.startDate,
-        dueDate: r.dueDate,
-        pickupTime: r.pickupTime,
-        dueTime: r.dueTime,
-        status: r.status,
-        type: r.type,
-      });
+  for (const r of bookings) {
+    if (!facilityBookings[r.equipmentId]) {
+      facilityBookings[r.equipmentId] = [];
     }
+    facilityBookings[r.equipmentId].push({
+      id: r.id,
+      startDate: r.startDate,
+      dueDate: r.dueDate,
+      pickupTime: r.pickupTime,
+      dueTime: r.dueTime,
+      status: r.status,
+      type: r.type,
+    });
     if (r.status === "Approved") {
       const existing = facilityReservations[r.equipmentId];
       if (!existing || r.dueDate > existing.dueDate) {
