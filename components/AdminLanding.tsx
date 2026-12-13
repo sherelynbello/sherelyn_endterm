@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useRef, useState } from "react";
 import AdminPortal, { AdminProfile } from "@/components/AdminPortal";
 
 interface StatusNotice {
@@ -21,30 +21,7 @@ export default function AdminLanding() {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [authenticatedAdmin, setAuthenticatedAdmin] =
     useState<AdminProfile | null>(null);
-  const [checkingSession, setCheckingSession] = useState(true);
   const inFlightRef = useRef(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    async function restoreSession() {
-      try {
-        const response = await fetch("/api/admin/session", {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (response.ok) {
-          const { admin } = (await response.json()) as { admin: AdminProfile };
-          if (!controller.signal.aborted) setAuthenticatedAdmin(admin);
-        }
-      } catch {
-        // The sign-in form remains available when session restoration fails.
-      } finally {
-        if (!controller.signal.aborted) setCheckingSession(false);
-      }
-    }
-    void restoreSession();
-    return () => controller.abort();
-  }, []);
 
   function clearFieldError(fieldName: string) {
     if (fieldErrors[fieldName]) {
@@ -73,7 +50,7 @@ export default function AdminLanding() {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (checkingSession || inFlightRef.current || !validateForm()) return;
+    if (inFlightRef.current || !validateForm()) return;
 
     inFlightRef.current = true;
     setIsSubmitting(true);
@@ -147,9 +124,7 @@ export default function AdminLanding() {
       </div>
 
       <main className="relative z-10 flex w-full justify-center">
-        {checkingSession ? (
-          <p role="status" className="self-center text-sm text-white">Checking admin session…</p>
-        ) : authenticatedAdmin ? (
+        {authenticatedAdmin ? (
           <AdminPortal
             admin={authenticatedAdmin}
             onSignOut={handleSignOut}
