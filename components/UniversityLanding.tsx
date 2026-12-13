@@ -39,6 +39,28 @@ const SEX_OPTIONS = [
   { value: "Prefer not to say", label: "Prefer not to say" },
 ];
 
+function calculateAgeFromIso(isoDate: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const today = new Date();
+  const dob = new Date(y, m - 1, d);
+  if (
+    Number.isNaN(dob.getTime()) ||
+    dob.getFullYear() !== y ||
+    dob.getMonth() !== m - 1 ||
+    dob.getDate() !== d ||
+    dob > today
+  ) {
+    return null;
+  }
+  let age = today.getFullYear() - y;
+  const monthDiff = today.getMonth() - (m - 1);
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < d)) {
+    age -= 1;
+  }
+  return age >= 0 ? age : null;
+}
+
 export default function UniversityLanding() {
   const [mode, setMode] = useState<AuthMode>("login");
 
@@ -684,10 +706,10 @@ const LANDING_FIELD_IDS: Record<string, string> = {
         ) : (
           <section
             aria-labelledby="auth-card-title"
-            className={`w-full rounded-2xl border border-white/12 bg-[#141c2c]/92 p-6 shadow-[0_24px_64px_rgba(0,0,0,0.58)] backdrop-blur-xl sm:p-8 ${
+            className={`w-full rounded-2xl border border-white/12 bg-[#141c2c]/92 shadow-[0_24px_64px_rgba(0,0,0,0.58)] backdrop-blur-xl ${
               mode === "signup"
-                ? "max-h-[90vh] max-w-[560px] overflow-y-auto scroll-smooth"
-                : "max-w-[420px]"
+                ? "max-w-[960px] p-5 sm:p-6"
+                : "max-w-[420px] p-6 sm:p-8"
             }`}
           >
             {/* Brand Header */}
@@ -811,7 +833,7 @@ const LANDING_FIELD_IDS: Record<string, string> = {
               {/* SIGN UP FIELDS */}
               {mode === "signup" && (
                 <>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                     <div>
                       <label
                         htmlFor="last-name"
@@ -877,9 +899,7 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                         </p>
                       )}
                     </div>
-                  </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
                       <label
                         htmlFor="middle-name"
@@ -917,8 +937,8 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                     />
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
+                    <div className="lg:col-span-2">
                       <CustomDropdown
                         id="sex"
                         label="Sex"
@@ -937,7 +957,7 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                     </div>
 
                     {/* Single Contact Number input with country choice */}
-                    <div>
+                    <div className="lg:col-span-4">
                       <label
                         htmlFor="contact-number"
                         className="mb-1.5 block text-xs font-medium text-slate-200"
@@ -1030,25 +1050,52 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                         </p>
                       )}
                     </div>
-                  </div>
 
-                  {/* Birthdate */}
-                  <BirthdatePicker
-                    id="signup-birthdate"
-                    label="Birthdate"
-                    theme="dark"
-                    value={birthdate}
-                    error={fieldErrors.birthdate}
-                    onChange={(iso) =>
-                      updateField(setBirthdate, "birthdate", iso)
-                    }
-                  />
+                  {/* Birthdate & Automatic Age */}
+                    <div className="lg:col-span-4">
+                      <BirthdatePicker
+                        id="signup-birthdate"
+                        label="Birthdate"
+                        theme="dark"
+                        value={birthdate}
+                        error={fieldErrors.birthdate}
+                        onChange={(iso) =>
+                          updateField(setBirthdate, "birthdate", iso)
+                        }
+                      />
+                    </div>
+                    <div className="lg:col-span-2">
+                      <label
+                        htmlFor="signup-age"
+                        className="mb-1.5 block text-xs font-medium text-slate-200"
+                      >
+                        Age
+                      </label>
+                      {(() => {
+                        const computedAge = calculateAgeFromIso(birthdate);
+                        return (
+                          <input
+                            id="signup-age"
+                            type="text"
+                            readOnly
+                            tabIndex={-1}
+                            value={
+                              computedAge !== null
+                                ? `${computedAge} ${computedAge === 1 ? "yr" : "yrs"}`
+                                : "—"
+                            }
+                            aria-label="Calculated age"
+                            className="w-full cursor-default rounded-xl border border-white/12 bg-[#2c3347]/60 px-3.5 py-2.5 text-sm font-medium text-slate-200 focus:outline-none"
+                          />
+                        );
+                      })()}
+                    </div>
+                  </div>
                 </>
               )}
 
-              {/* Email Address (Login, Sign Up, Forgot Request) */}
+              {/* Email Address (Login & Forgot Request) */}
               {(mode === "login" ||
-                mode === "signup" ||
                 (mode === "forgot" && forgotStep === "request")) && (
                 <div>
                   <label
@@ -1200,15 +1247,45 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                 </>
               )}
 
-              {/* Password (Login & Sign Up) */}
+              {/* Email + Password (Login & Sign Up) */}
               {(mode === "login" || mode === "signup") && (
                 <div
                   className={
                     mode === "signup"
-                      ? "grid grid-cols-1 gap-4 sm:grid-cols-2"
+                      ? "grid grid-cols-1 gap-3 lg:grid-cols-3"
                       : ""
                   }
                 >
+                  {mode === "signup" && (
+                    <div>
+                      <label
+                        htmlFor="email"
+                        className="mb-1.5 block text-xs font-medium text-slate-200"
+                      >
+                        Email Address
+                      </label>
+                      <input
+                        id="email"
+                        name="email"
+                        type="email"
+                        autoComplete="off"
+                        placeholder="e.g. sherepotpot@gmail.com"
+                        value={email}
+                        onChange={(e) =>
+                          updateField(setEmail, "email", e.target.value)
+                        }
+                        aria-invalid={Boolean(fieldErrors.email)}
+                        className={`${inputBase} ${
+                          fieldErrors.email ? inputError : inputNormal
+                        }`}
+                      />
+                      {fieldErrors.email && (
+                        <p className="mt-1 text-xs text-rose-300">
+                          {fieldErrors.email}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div>
                     <PasswordField
                       id="password"
