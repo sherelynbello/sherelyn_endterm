@@ -2,7 +2,9 @@
 
 import Image from "next/image";
 import { FormEvent, useEffect, useRef, useState } from "react";
-import BirthdatePicker from "@/components/BirthdatePicker";
+import BirthdatePicker, {
+  calculateAgeFromIso,
+} from "@/components/BirthdatePicker";
 import CustomDropdown from "@/components/CustomDropdown";
 import PasswordField from "@/components/PasswordField";
 import UniversityPortal, { StudentProfile } from "@/components/UniversityPortal";
@@ -38,28 +40,6 @@ const SEX_OPTIONS = [
   { value: "Female", label: "Female" },
   { value: "Prefer not to say", label: "Prefer not to say" },
 ];
-
-function calculateAgeFromIso(isoDate: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const today = new Date();
-  const dob = new Date(y, m - 1, d);
-  if (
-    Number.isNaN(dob.getTime()) ||
-    dob.getFullYear() !== y ||
-    dob.getMonth() !== m - 1 ||
-    dob.getDate() !== d ||
-    dob > today
-  ) {
-    return null;
-  }
-  let age = today.getFullYear() - y;
-  const monthDiff = today.getMonth() - (m - 1);
-  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < d)) {
-    age -= 1;
-  }
-  return age >= 0 ? age : null;
-}
 
 export default function UniversityLanding() {
   const [mode, setMode] = useState<AuthMode>("login");

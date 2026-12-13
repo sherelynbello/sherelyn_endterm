@@ -56,7 +56,13 @@ export interface AdminMemberRecord {
   createdAt: string;
 }
 
-type AdminView = "overview" | "requests" | "inventory" | "members" | "audit";
+type AdminView =
+  | "overview"
+  | "requests"
+  | "borrowed"
+  | "inventory"
+  | "members"
+  | "audit";
 
 interface AdminPortalProps {
   admin: AdminProfile;
@@ -196,6 +202,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
   const [reqSearch, setReqSearch] = useState("");
   const [reqStatusFilter, setReqStatusFilter] = useState<"All" | RequestStatus>("All");
   const [reqTypeFilter, setReqTypeFilter] = useState<"All" | "Borrow" | "Reserve" | "Request">("All");
+  const [borrowedSearch, setBorrowedSearch] = useState("");
+  const [borrowedScopeFilter, setBorrowedScopeFilter] = useState<"All" | "Equipment" | "Facilities">("All");
 
   // Filters: Inventory
   const [invSearch, setInvSearch] = useState("");
@@ -1231,6 +1239,11 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
       badge: unseenRequestsCount > 0 ? unseenRequestsCount : undefined,
     },
     {
+      id: "borrowed",
+      label: "Currently Borrowed",
+      badge: stats.approvedCount > 0 ? stats.approvedCount : undefined,
+    },
+    {
       id: "inventory",
       label: "Equipment & Facilities",
       badge: unseenInventoryCount > 0 ? unseenInventoryCount : undefined,
@@ -1252,6 +1265,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
       ? "Dashboard"
       : view === "requests"
       ? "Borrow Requests"
+      : view === "borrowed"
+      ? "Currently Borrowed"
       : view === "inventory"
       ? "Equipment & Facilities"
       : view === "members"
@@ -1606,9 +1621,9 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                     <button
                       type="button"
                       onClick={() => {
-                        setReqStatusFilter("Approved");
-                        setReqTypeFilter("All");
-                        setView("requests");
+                        setBorrowedSearch("");
+                        setBorrowedScopeFilter("All");
+                        setView("borrowed");
                       }}
                       className="cursor-pointer rounded-2xl border border-slate-200/80 bg-white p-5 text-left shadow-xs transition hover:border-[#dca03a] hover:shadow-md"
                     >
@@ -2852,6 +2867,195 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                   )}
                 </div>
               )}
+
+              {/* CURRENTLY BORROWED VIEW */}
+              {view === "borrowed" &&
+                (() => {
+                  const q = borrowedSearch.trim().toLowerCase();
+                  const borrowedList = requests.filter((r) => {
+                    if (r.status !== "Approved") return false;
+                    if (
+                      borrowedScopeFilter === "Equipment" &&
+                      r.category === "Campus Facilities"
+                    ) {
+                      return false;
+                    }
+                    if (
+                      borrowedScopeFilter === "Facilities" &&
+                      r.category !== "Campus Facilities"
+                    ) {
+                      return false;
+                    }
+                    if (!q) return true;
+                    return (
+                      r.requestCode.toLowerCase().includes(q) ||
+                      r.borrowerName.toLowerCase().includes(q) ||
+                      r.email.toLowerCase().includes(q) ||
+                      r.equipmentName.toLowerCase().includes(q) ||
+                      r.category.toLowerCase().includes(q)
+                    );
+                  });
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs lg:flex-row lg:items-center lg:justify-between">
+                        <input
+                          type="search"
+                          value={borrowedSearch}
+                          onChange={(e) => setBorrowedSearch(e.target.value)}
+                          placeholder="Search borrower, code, equipment, or facility..."
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-[#dca03a] focus:bg-white lg:max-w-xs"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          {(["All", "Equipment", "Facilities"] as const).map(
+                            (scope) => (
+                              <button
+                                key={scope}
+                                type="button"
+                                onClick={() => setBorrowedScopeFilter(scope)}
+                                className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                                  borrowedScopeFilter === scope
+                                    ? "bg-[#dca03a] text-[#141926]"
+                                    : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                                }`}
+                              >
+                                {scope}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+
+                      {borrowedList.length === 0 ? (
+                        <div className="rounded-2xl border border-slate-200/80 bg-white p-10 text-center text-xs text-slate-500 shadow-xs">
+                          No items or facilities are currently borrowed.
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {borrowedList.map((req) => (
+                            <div
+                              key={req.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => setSelectedRequest(req)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  setSelectedRequest(req);
+                                }
+                              }}
+                              className="flex cursor-pointer flex-col justify-between gap-4 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs transition hover:border-[#dca03a] hover:shadow-md sm:flex-row sm:items-center"
+                            >
+                              <div className="flex min-w-0 items-start gap-3.5">
+                                <img
+                                  src={getRequestPhotoUrl(req)}
+                                  alt={req.equipmentName}
+                                  className="h-14 w-14 shrink-0 rounded-xl border border-slate-200 bg-slate-100 object-cover"
+                                />
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-xs font-bold text-[#b57917]">
+                                      {req.requestCode}
+                                    </span>
+                                    <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                      Currently Borrowed
+                                    </span>
+                                    <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                                      {req.type}
+                                    </span>
+                                    <span className="text-xs font-bold text-slate-900">
+                                      {req.borrowerName}
+                                    </span>
+                                    <span className="text-[11px] text-slate-500">
+                                      ({req.email})
+                                    </span>
+                                  </div>
+                                  <p className="text-sm font-semibold text-slate-900">
+                                    {req.equipmentName}
+                                  </p>
+                                  <p className="text-xs text-slate-500">
+                                    {req.category} &middot; {req.storageLocation}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500">
+                                    Schedule:{" "}
+                                    <span className="font-medium text-slate-800">
+                                      {req.startDate}
+                                    </span>{" "}
+                                    to{" "}
+                                    <span className="font-medium text-slate-800">
+                                      {req.dueDate}
+                                    </span>
+                                    {req.pickupTime && req.dueTime
+                                      ? ` (${req.pickupTime} – ${req.dueTime})`
+                                      : ""}
+                                  </p>
+                                  {req.letterFileName && req.letterFileUrl && (
+                                    <div className="pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setPreviewDrawMode(false);
+                                          setPreviewModal({
+                                            title: `Request Letter · ${req.requestCode}`,
+                                            subtitle: `${req.borrowerName} — ${req.equipmentName}`,
+                                            url:
+                                              req.signedLetterFileUrl ||
+                                              req.letterFileUrl!,
+                                            isImage: (
+                                              req.signedLetterFileUrl ||
+                                              req.letterFileUrl!
+                                            ).startsWith("data:image/"),
+                                            fileName:
+                                              req.signedLetterFileName ||
+                                              req.letterFileName,
+                                            requestId: req.id,
+                                          });
+                                        }}
+                                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                                          req.signedLetterFileUrl ||
+                                          req.adminSignatureUrl
+                                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                            : "border-amber-200 bg-amber-50 text-[#b57917] hover:bg-amber-100"
+                                        }`}
+                                      >
+                                        <span>
+                                          View Attached Letter ({req.letterFileName})
+                                        </span>
+                                        {(req.signedLetterFileUrl ||
+                                          req.adminSignatureUrl) && (
+                                          <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                                            Signed
+                                          </span>
+                                        )}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div
+                                className="flex shrink-0 items-center gap-2"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={busyId === req.id}
+                                  onClick={() =>
+                                    handleUpdateRequestStatus(req.id, "Returned")
+                                  }
+                                  className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:opacity-50"
+                                >
+                                  Mark as Returned
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {/* INVENTORY VIEW */}
               {view === "inventory" && (

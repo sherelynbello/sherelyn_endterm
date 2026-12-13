@@ -18,6 +18,28 @@ function getTodayIsoLocal(): string {
   )}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
+export function calculateAgeFromIso(isoDate: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const today = new Date();
+  const dob = new Date(y, m - 1, d);
+  if (
+    Number.isNaN(dob.getTime()) ||
+    dob.getFullYear() !== y ||
+    dob.getMonth() !== m - 1 ||
+    dob.getDate() !== d ||
+    dob > today
+  ) {
+    return null;
+  }
+  let age = today.getFullYear() - y;
+  const monthDiff = today.getMonth() - (m - 1);
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < d)) {
+    age -= 1;
+  }
+  return age >= 0 ? age : null;
+}
+
 export default function BirthdatePicker({
   id,
   label = "Birthdate",

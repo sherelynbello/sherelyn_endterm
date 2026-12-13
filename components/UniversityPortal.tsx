@@ -3,7 +3,9 @@
 import Image from "next/image";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import AvatarCropModal from "@/components/AvatarCropModal";
-import BirthdatePicker from "@/components/BirthdatePicker";
+import BirthdatePicker, {
+  calculateAgeFromIso,
+} from "@/components/BirthdatePicker";
 import CustomDropdown from "@/components/CustomDropdown";
 import FacilityCalendarModal, {
   type FacilityBookingSlot,
@@ -63,6 +65,7 @@ type PortalView =
   | "browse"
   | "facilities"
   | "requests"
+  | "borrowed"
   | "returned"
   | "profile"
   | "borrow-form"
@@ -2251,6 +2254,8 @@ export default function UniversityPortal({
       ? "Campus Facilities"
       : view === "requests"
       ? "My Requests"
+      : view === "borrowed"
+      ? "My Borrow"
       : view === "returned"
       ? "My Returned"
       : "Profile";
@@ -2322,6 +2327,7 @@ export default function UniversityPortal({
                 { id: "browse", label: "Browse Equipment" },
                 { id: "facilities", label: "Campus Facilities" },
                 { id: "requests", label: "My Requests" },
+                { id: "borrowed", label: "My Borrow" },
                 { id: "returned", label: "My Returned" },
                 { id: "profile", label: "My Profile" },
               ] as const
@@ -2334,6 +2340,8 @@ export default function UniversityPortal({
               const badgeCount =
                 item.id === "requests"
                   ? pendingRequests.length
+                  : item.id === "borrowed"
+                  ? borrowedRequests.length
                   : item.id === "returned"
                   ? returnedRequests.filter((r) => !seenReturnedIds.has(r.id))
                       .length
@@ -4346,6 +4354,118 @@ export default function UniversityPortal({
                 </div>
               )}
 
+              {/* MY BORROW VIEW */}
+              {view === "borrowed" && (
+                <div className="mx-auto max-w-4xl space-y-6">
+                  <div>
+                    <p className="text-[11px] font-bold tracking-wider text-[#b57917] uppercase">
+                      Active Loans
+                    </p>
+                    <h2 className="text-2xl font-bold text-slate-900">
+                      My Borrow
+                    </h2>
+                    <p className="mt-1 text-sm text-slate-500">
+                      View all equipment and campus facilities you are currently
+                      borrowing.
+                    </p>
+                  </div>
+
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Currently Borrowed Items &amp; Facilities
+                      </h3>
+                      <span className="text-xs font-bold text-emerald-600">
+                        {borrowedRequests.length}
+                      </span>
+                    </div>
+
+                    {borrowedRequests.length === 0 ? (
+                      <div className="rounded-2xl border border-slate-200/80 bg-white p-8 text-center text-xs text-slate-400">
+                        No currently borrowed equipment or facilities.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200/80 bg-white/95 shadow-sm">
+                        {borrowedRequests.map((req) => {
+                          const matchedItem = equipment.find(
+                            (e) => e.id === req.equipmentId
+                          );
+                          const parsedNumericId = parseEquipmentNumericId(
+                            req.equipmentId,
+                            matchedItem?.numericId
+                          );
+                          return (
+                            <div key={req.id} className="p-6 sm:p-7">
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="flex items-start gap-3.5">
+                                  <img
+                                    src={getEquipmentPhotoUrl({
+                                      numericId: parsedNumericId,
+                                      name: req.equipmentName,
+                                      category: req.category,
+                                      imageUrl: matchedItem?.imageUrl,
+                                    })}
+                                    alt={req.equipmentName}
+                                    className="h-14 w-20 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
+                                  />
+                                  <div>
+                                    <h4 className="text-base font-bold text-slate-900">
+                                      {req.equipmentName}
+                                    </h4>
+                                    <p className="mt-0.5 text-sm text-slate-500">
+                                      {req.category} · {req.storageLocation}
+                                    </p>
+                                  </div>
+                                </div>
+                                <span className="rounded-xl bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700">
+                                  {req.category === "Campus Facilities"
+                                    ? "Approved · Facility Booked"
+                                    : "Approved · Currently Borrowed"}
+                                </span>
+                              </div>
+
+                              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                  <p className="text-xs text-slate-400">
+                                    {req.type === "Reserve"
+                                      ? "Pickup date"
+                                      : "Borrow date"}
+                                  </p>
+                                  <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                    {req.startDate}
+                                    {req.pickupTime ? ` at ${req.pickupTime}` : ""}
+                                  </p>
+                                </div>
+                                <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                  <p className="text-xs text-slate-400">
+                                    Due date
+                                  </p>
+                                  <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                    {req.dueDate}
+                                    {req.dueTime ? ` at ${req.dueTime}` : ""}
+                                  </p>
+                                </div>
+                              </div>
+
+                              {req.reason && (
+                                <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
+                                  <p className="text-xs text-slate-400">
+                                    Reason for borrowing
+                                  </p>
+                                  <p className="mt-0.5 text-sm font-medium text-slate-700">
+                                    {req.reason}
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* MY RETURNED VIEW */}
               {view === "returned" && (
                 <div className="mx-auto max-w-4xl space-y-6">
@@ -4590,6 +4710,21 @@ export default function UniversityPortal({
                             </p>
                             <p className="mt-1 text-sm font-bold text-slate-900">
                               {student.birthdate || "Not specified"}
+                            </p>
+                          </div>
+                          <div className="rounded-xl border border-slate-100 bg-slate-50/70 px-4 py-3">
+                            <p className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                              Age
+                            </p>
+                            <p className="mt-1 text-sm font-bold text-slate-900">
+                              {(() => {
+                                const age = calculateAgeFromIso(
+                                  student.birthdate ?? ""
+                                );
+                                return age !== null
+                                  ? `${age} ${age === 1 ? "yr" : "yrs"}`
+                                  : "Not specified";
+                              })()}
                             </p>
                           </div>
                         </div>
@@ -5048,27 +5183,57 @@ export default function UniversityPortal({
                           />
                         </div>
 
-                        <BirthdatePicker
-                          id="profile-birthdate"
-                          label="Birthdate"
-                          theme="light"
-                          value={birthdate}
-                          error={profileErrors.birthdate}
-                          onChange={(iso) => {
-                            setBirthdate(iso);
-                            setProfileErrors((prev) => ({
-                              ...prev,
-                              birthdate: "",
-                            }));
-                            profileKeyRef.current = null;
-                          }}
-                          onInvalidChange={(reason) => {
-                            setProfileErrors((prev) => ({
-                              ...prev,
-                              birthdate: reason ?? "",
-                            }));
-                          }}
-                        />
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="sm:col-span-2">
+                            <BirthdatePicker
+                              id="profile-birthdate"
+                              label="Birthdate"
+                              theme="light"
+                              value={birthdate}
+                              error={profileErrors.birthdate}
+                              onChange={(iso) => {
+                                setBirthdate(iso);
+                                setProfileErrors((prev) => ({
+                                  ...prev,
+                                  birthdate: "",
+                                }));
+                                profileKeyRef.current = null;
+                              }}
+                              onInvalidChange={(reason) => {
+                                setProfileErrors((prev) => ({
+                                  ...prev,
+                                  birthdate: reason ?? "",
+                                }));
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="profile-age"
+                              className="mb-1.5 block text-xs font-semibold text-slate-700"
+                            >
+                              Age
+                            </label>
+                            {(() => {
+                              const computedAge = calculateAgeFromIso(birthdate);
+                              return (
+                                <input
+                                  id="profile-age"
+                                  type="text"
+                                  readOnly
+                                  tabIndex={-1}
+                                  value={
+                                    computedAge !== null
+                                      ? `${computedAge} ${computedAge === 1 ? "yr" : "yrs"}`
+                                      : "—"
+                                  }
+                                  aria-label="Calculated age"
+                                  className="w-full cursor-default rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-700 focus:outline-none"
+                                />
+                              );
+                            })()}
+                          </div>
+                        </div>
                       </div>
 
                       <div>
