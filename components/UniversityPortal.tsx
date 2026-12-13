@@ -684,6 +684,89 @@ export default function UniversityPortal({
     signatureUrl?: string;
   } | null>(null);
 
+  async function openRequestDocument(
+    req: EquipmentRequestItem,
+    preferSigned = false
+  ) {
+    let resolved = req;
+    if (!req.letterFileUrl && !req.signedLetterFileUrl) {
+      setDocPreview({
+        title: preferSigned
+          ? `Signed Letter · ${req.requestCode}`
+          : `Submitted Letter · ${req.requestCode}`,
+        url: "",
+        fileName:
+          req.signedLetterFileName || req.letterFileName || "request-letter",
+      });
+      try {
+        const res = await fetch(
+          `/api/equipment/borrow?attachmentId=${encodeURIComponent(req.id)}&email=${encodeURIComponent(req.email)}`,
+          { cache: "no-store" }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            attachment?: {
+              letterFileUrl?: string;
+              signedLetterFileUrl?: string;
+              adminSignatureUrl?: string;
+            };
+          };
+          if (data.attachment) {
+            resolved = {
+              ...req,
+              letterFileUrl: data.attachment.letterFileUrl ?? req.letterFileUrl,
+              signedLetterFileUrl:
+                data.attachment.signedLetterFileUrl ?? req.signedLetterFileUrl,
+              adminSignatureUrl:
+                data.attachment.adminSignatureUrl ?? req.adminSignatureUrl,
+            };
+            setRequests((prev) =>
+              prev.map((item) => (item.id === req.id ? resolved : item))
+            );
+          }
+        }
+      } catch {
+        // Keep modal open; fallback message will show if unavailable
+      }
+    }
+
+    const isPdfOrig = Boolean(
+      resolved.letterFileUrl?.startsWith("data:application/pdf") ||
+        resolved.letterFileName?.toLowerCase().endsWith(".pdf")
+    );
+    const signedIsPdf = Boolean(
+      resolved.signedLetterFileUrl?.startsWith("data:application/pdf")
+    );
+    const url = isPdfOrig
+      ? signedIsPdf
+        ? resolved.signedLetterFileUrl!
+        : resolved.letterFileUrl || resolved.signedLetterFileUrl || ""
+      : resolved.signedLetterFileUrl || resolved.letterFileUrl || "";
+
+    setDocPreview({
+      title:
+        preferSigned ||
+        resolved.signedLetterFileUrl ||
+        resolved.adminSignatureUrl
+          ? `Signed Letter · ${resolved.requestCode}`
+          : `Submitted Letter · ${resolved.requestCode}`,
+      url,
+      fileName: isPdfOrig
+        ? signedIsPdf
+          ? resolved.signedLetterFileName ||
+            resolved.letterFileName ||
+            "signed-letter.pdf"
+          : resolved.letterFileName || "request-letter.pdf"
+        : resolved.signedLetterFileName ||
+          resolved.letterFileName ||
+          "request-letter",
+      signatureUrl: signedIsPdf
+        ? undefined
+        : resolved.adminSignatureUrl ||
+          (isPdfOrig ? resolved.signedLetterFileUrl : undefined),
+    });
+  }
+
   // Facebook-style Deactivate / Delete Account state
   const [accountAction, setAccountAction] = useState<"deactivate" | "delete">(
     "deactivate"
@@ -4140,77 +4223,44 @@ export default function UniversityPortal({
                                   Submitted Letter: {req.letterFileName}
                                 </span>
                               </div>
-                              {req.letterFileUrl && (
+                              {(req.letterFileUrl || req.letterFileName) && (
                                 <div className="flex shrink-0 items-center gap-3">
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const isPdfOrig = Boolean(
-                                        req.letterFileUrl?.startsWith(
-                                          "data:application/pdf"
-                                        ) ||
-                                          req.letterFileName
-                                            ?.toLowerCase()
-                                            .endsWith(".pdf")
-                                      );
-                                      const signedIsPdf = Boolean(
-                                        req.signedLetterFileUrl?.startsWith(
-                                          "data:application/pdf"
-                                        )
-                                      );
-                                      setDocPreview({
-                                        title:
-                                          req.signedLetterFileUrl ||
-                                          req.adminSignatureUrl
-                                            ? `Signed Letter · ${req.requestCode}`
-                                            : `Submitted Letter · ${req.requestCode}`,
-                                        url: isPdfOrig
-                                          ? signedIsPdf
-                                            ? req.signedLetterFileUrl!
-                                            : req.letterFileUrl!
-                                          : req.signedLetterFileUrl ||
-                                            req.letterFileUrl!,
-                                        fileName: isPdfOrig
-                                          ? signedIsPdf
-                                            ? req.signedLetterFileName ||
-                                              req.letterFileName!
-                                            : req.letterFileName!
-                                          : req.signedLetterFileName ||
-                                            req.letterFileName!,
-                                        signatureUrl: signedIsPdf
-                                          ? undefined
-                                          : req.adminSignatureUrl ||
-                                            (isPdfOrig
-                                              ? req.signedLetterFileUrl
-                                              : undefined),
-                                      });
+                                      void openRequestDocument(req, false);
                                     }}
                                     className="cursor-pointer text-xs font-bold text-[#111c2d] hover:underline"
                                   >
                                     View
                                   </button>
-                                  <a
-                                    href={
-                                      req.signedLetterFileUrl ||
-                                      req.letterFileUrl
-                                    }
-                                    download={
-                                      req.signedLetterFileName ||
-                                      req.letterFileName
-                                    }
-                                    className="text-xs font-bold text-[#b57917] hover:underline"
-                                  >
-                                    Download
-                                  </a>
+                                  {(req.signedLetterFileUrl ||
+                                    req.letterFileUrl) && (
+                                    <a
+                                      href={
+                                        req.signedLetterFileUrl ||
+                                        req.letterFileUrl
+                                      }
+                                      download={
+                                        req.signedLetterFileName ||
+                                        req.letterFileName
+                                      }
+                                      className="text-xs font-bold text-[#b57917] hover:underline"
+                                    >
+                                      Download
+                                    </a>
+                                  )}
                                 </div>
                               )}
                             </div>
                           )}
 
                           {req.status === "Approved" &&
-                            ((req.signedLetterFileName &&
-                              req.signedLetterFileUrl) ||
-                              (req.adminSignatureUrl && req.letterFileUrl)) && (
+                            Boolean(
+                              req.signedLetterFileName ||
+                                req.signedLetterFileUrl ||
+                                req.adminSignatureUrl
+                            ) && (
                             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/75 px-4 py-2.5">
                               <div className="flex min-w-0 items-center gap-2">
                                 <span className="text-sm">✍️</span>
@@ -4223,63 +4273,29 @@ export default function UniversityPortal({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const isPdfOrig = Boolean(
-                                      req.letterFileUrl?.startsWith(
-                                        "data:application/pdf"
-                                      ) ||
-                                        req.letterFileName
-                                          ?.toLowerCase()
-                                          .endsWith(".pdf")
-                                    );
-                                    const signedIsPdf = Boolean(
-                                      req.signedLetterFileUrl?.startsWith(
-                                        "data:application/pdf"
-                                      )
-                                    );
-                                    setDocPreview({
-                                      title: `Signed Letter · ${req.requestCode}`,
-                                      url: isPdfOrig
-                                        ? signedIsPdf
-                                          ? req.signedLetterFileUrl!
-                                          : req.letterFileUrl!
-                                        : req.signedLetterFileUrl ||
-                                          req.letterFileUrl!,
-                                      fileName: isPdfOrig
-                                        ? signedIsPdf
-                                          ? req.signedLetterFileName ||
-                                            req.letterFileName ||
-                                            "signed-letter.pdf"
-                                          : req.letterFileName ||
-                                            "signed-letter.pdf"
-                                        : req.signedLetterFileName ||
-                                          req.letterFileName ||
-                                          "signed-letter",
-                                      signatureUrl: signedIsPdf
-                                        ? undefined
-                                        : req.adminSignatureUrl ||
-                                          (isPdfOrig
-                                            ? req.signedLetterFileUrl
-                                            : undefined),
-                                    });
+                                    void openRequestDocument(req, true);
                                   }}
                                   className="cursor-pointer text-xs font-bold text-emerald-800 hover:underline"
                                 >
                                   View Signed Letter
                                 </button>
-                                <a
-                                  href={
-                                    req.signedLetterFileUrl ||
-                                    req.letterFileUrl!
-                                  }
-                                  download={
-                                    req.signedLetterFileName ||
-                                    req.letterFileName ||
-                                    "signed-letter"
-                                  }
-                                  className="text-xs font-bold text-emerald-700 hover:underline"
-                                >
-                                  Download
-                                </a>
+                                {(req.signedLetterFileUrl ||
+                                  req.letterFileUrl) && (
+                                  <a
+                                    href={
+                                      req.signedLetterFileUrl ||
+                                      req.letterFileUrl!
+                                    }
+                                    download={
+                                      req.signedLetterFileName ||
+                                      req.letterFileName ||
+                                      "signed-letter"
+                                    }
+                                    className="text-xs font-bold text-emerald-700 hover:underline"
+                                  >
+                                    Download
+                                  </a>
+                                )}
                               </div>
                             </div>
                           )}
@@ -6715,7 +6731,14 @@ export default function UniversityPortal({
               </div>
             </div>
             <div className="min-h-0 flex-1 overflow-auto bg-slate-100 p-4">
-              {docPreview.url.startsWith("data:image/") ? (
+              {!docPreview.url ? (
+                <div className="flex flex-col items-center justify-center py-16 text-center">
+                  <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-300 border-t-[#111c2d]" />
+                  <p className="mt-2.5 text-xs font-medium text-slate-500">
+                    Loading document...
+                  </p>
+                </div>
+              ) : docPreview.url.startsWith("data:image/") ? (
                 <div className="relative mx-auto w-fit">
                   <img
                     src={docPreview.url}

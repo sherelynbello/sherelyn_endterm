@@ -126,10 +126,14 @@ export async function fetchJdjsCatalog(): Promise<JdjsCatalog> {
       cache: "no-store",
       credentials: "omit",
       redirect: "error",
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(1800),
     });
 
     if (!response.ok) {
+      cachedCatalog = {
+        data: FALLBACK_CATALOG,
+        expiresAt: Date.now() + 60_000,
+      };
       return FALLBACK_CATALOG;
     }
 
@@ -175,6 +179,10 @@ export async function fetchJdjsCatalog(): Promise<JdjsCatalog> {
     };
     return resolved;
   } catch {
+    cachedCatalog = {
+      data: FALLBACK_CATALOG,
+      expiresAt: Date.now() + 60_000,
+    };
     return FALLBACK_CATALOG;
   }
 }

@@ -6,6 +6,7 @@ import {
   EMAIL_REGEX,
   getEquipmentById,
   getMemberByEmail,
+  getRequestAttachment,
   getRequestById,
   hasPendingAccountRequest,
   listEquipment,
@@ -99,6 +100,15 @@ async function getUserPayload(email: string) {
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const email = normalizeEmail(searchParams.get("email") ?? "");
+  const attachmentId = (searchParams.get("attachmentId") ?? "").trim();
+  if (attachmentId) {
+    const req = await getRequestById(attachmentId);
+    if (!req || (email && normalizeEmail(req.email) !== email)) {
+      return NextResponse.json({ error: "Request not found." }, { status: 404 });
+    }
+    const attachment = await getRequestAttachment(attachmentId);
+    return NextResponse.json({ attachment: attachment ?? {} });
+  }
   return NextResponse.json(await getUserPayload(email));
 }
 

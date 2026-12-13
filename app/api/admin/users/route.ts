@@ -6,6 +6,7 @@ import {
   EMAIL_REGEX,
   getAdminOverviewPayload,
   getMemberByEmail,
+  getMemberIdCardByEmail,
   MEMBER_ROLES,
   MemberRole,
   normalizeEmail,
@@ -21,6 +22,20 @@ interface UpdateMemberPayload {
   memberRole?: MemberRole;
   deactivationReasons?: string[];
   deactivationNote?: string;
+}
+
+export async function GET(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+  const email = (request.nextUrl.searchParams.get("email") ?? "").trim();
+  if (!email) {
+    return NextResponse.json(
+      { error: "email is required." },
+      { status: 400 }
+    );
+  }
+  const idCardUrl = await getMemberIdCardByEmail(email);
+  return NextResponse.json({ idCardUrl });
 }
 
 export async function PATCH(request: NextRequest) {

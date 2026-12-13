@@ -262,7 +262,9 @@ interface MemberRow {
   created_at: string;
 }
 
-function memberRowToStudent(row: MemberRow): StudentAccount {
+function memberRowToStudent(
+  row: Omit<MemberRow, "id_card_url"> & { id_card_url?: string | null }
+): StudentAccount {
   return {
     id: row.id,
     fullName: row.full_name,
@@ -466,15 +468,34 @@ export async function getMemberById(
   return data ? memberRowToStudent(data as MemberRow) : null;
 }
 
+const LIGHTWEIGHT_MEMBER_COLS =
+  "id,email,full_name,last_name,first_name,middle_name,middle_initial,extension,sex,birthdate,contact_number,member_role,member_id,course,profile_completed,avatar_url,id_verified,deactivated,deactivation_reasons,deactivation_note,created_at";
+
 export async function listMembers(): Promise<StudentAccount[]> {
   const supabase = getSupabaseAdmin();
   if (!supabase) throw dbError("Supabase is not configured", null);
   const { data, error } = await supabase
     .from("members")
-    .select("*")
+    .select(LIGHTWEIGHT_MEMBER_COLS)
     .order("created_at", { ascending: false });
   if (error) throw dbError("Failed to list members", error);
-  return (data as MemberRow[]).map(memberRowToStudent);
+  return (data as unknown as MemberRow[]).map(memberRowToStudent);
+}
+
+export async function getMemberIdCardByEmail(
+  email: string
+): Promise<string | null> {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return null;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw dbError("Supabase is not configured", null);
+  const { data, error } = await supabase
+    .from("members")
+    .select("id_card_url")
+    .eq("email", normalized)
+    .maybeSingle();
+  if (error) throw dbError("Failed to load member ID card", error);
+  return (data as { id_card_url: string | null } | null)?.id_card_url ?? null;
 }
 
 export async function updateMemberProfile(
@@ -967,12 +988,21 @@ async function ensureEquipmentSeeded(): Promise<void> {
 export async function listEquipment(): Promise<EquipmentItem[]> {
   const supabase = getSupabaseAdmin();
   if (!supabase) throw dbError("Supabase is not configured", null);
-  await ensureEquipmentSeeded();
   const { data, error } = await supabase
     .from("equipment")
     .select("*")
     .order("numeric_id", { ascending: true });
   if (error) throw dbError("Failed to list equipment", error);
+  if (!data || data.length === 0) {
+    await ensureEquipmentSeeded();
+    const { data: seeded, error: seededErr } = await supabase
+      .from("equipment")
+      .select("*")
+      .order("numeric_id", { ascending: true });
+    if (seededErr) throw dbError("Failed to list equipment", seededErr);
+    return (seeded as EquipmentRow[]).map(equipmentRowToItem);
+  }
+  equipmentSeededOnce = true;
   return (data as EquipmentRow[]).map(equipmentRowToItem);
 }
 
@@ -1163,52 +1193,39 @@ export async function listRequests(email?: string): Promise<EquipmentRequestItem
   const { data, error } = await query;
   if (error) throw dbError("Failed to list equipment requests", error);
 
-  const items = (data as unknown as RequestRow[]).map(requestRowToItem);
-  const missingIds = items
-    .filter((item) => !requestAttachmentCache.has(item.id))
-    .map((item) => item.id);
+  return (data as unknown as RequestRow[]).map(requestRowToItem);
+}
 
-  if (missingIds.length > 0) {
-    const chunks: string[][] = [];
-    for (let i = 0; i < missingIds.length; i += 4) {
-      chunks.push(missingIds.slice(i, i + 4));
-    }
-    await Promise.all(
-      chunks.map(async (chunk) => {
-        const { data: attRows, error: attError } = await supabase
-          .from("equipment_requests")
-          .select("id,letter_file_url,signed_letter_file_url,admin_signature_url")
-          .in("id", chunk);
-        if (!attError && attRows) {
-          for (const row of attRows as Array<{
-            id: string;
-            letter_file_url: string | null;
-            signed_letter_file_url: string | null;
-            admin_signature_url: string | null;
-          }>) {
-            requestAttachmentCache.set(row.id, {
-              letterFileUrl: row.letter_file_url ?? undefined,
-              signedLetterFileUrl: row.signed_letter_file_url ?? undefined,
-              adminSignatureUrl: row.admin_signature_url ?? undefined,
-            });
-          }
-        }
-      })
-    );
-  }
-
-  return items.map((item) => {
-    const cached = requestAttachmentCache.get(item.id);
-    return cached
-      ? {
-          ...item,
-          letterFileUrl: cached.letterFileUrl ?? item.letterFileUrl,
-          signedLetterFileUrl:
-            cached.signedLetterFileUrl ?? item.signedLetterFileUrl,
-          adminSignatureUrl: cached.adminSignatureUrl ?? item.adminSignatureUrl,
-        }
-      : item;
-  });
+export async function getRequestAttachment(id: string): Promise<{
+  letterFileUrl?: string;
+  signedLetterFileUrl?: string;
+  adminSignatureUrl?: string;
+} | null> {
+  if (!UUID_REGEX.test(id)) return null;
+  const cached = requestAttachmentCache.get(id);
+  if (cached) return cached;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw dbError("Supabase is not configured", null);
+  const { data, error } = await supabase
+    .from("equipment_requests")
+    .select("id,letter_file_url,signed_letter_file_url,admin_signature_url")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw dbError("Failed to load request attachment", error);
+  if (!data) return null;
+  const row = data as {
+    id: string;
+    letter_file_url: string | null;
+    signed_letter_file_url: string | null;
+    admin_signature_url: string | null;
+  };
+  const result = {
+    letterFileUrl: row.letter_file_url ?? undefined,
+    signedLetterFileUrl: row.signed_letter_file_url ?? undefined,
+    adminSignatureUrl: row.admin_signature_url ?? undefined,
+  };
+  requestAttachmentCache.set(id, result);
+  return result;
 }
 
 export async function listFacilityBookings() {
@@ -1600,7 +1617,7 @@ async function listAuditLogs(): Promise<AuditLogEntry[]> {
     .from("audit_logs")
     .select("*")
     .order("timestamp", { ascending: false })
-    .limit(500);
+    .limit(200);
   if (error) throw dbError("Failed to list audit logs", error);
   return (data as AuditLogRow[]).map((row) => ({
     id: String(row.id),

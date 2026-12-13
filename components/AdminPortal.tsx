@@ -314,25 +314,48 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
         );
       }
       if (data.requests) {
-        const nextReqs = data.requests;
-        setRequests(nextReqs);
-        setSelectedRequest((prev) =>
-          prev ? nextReqs.find((r) => r.id === prev.id) ?? null : null
-        );
+        setRequests((prev) => {
+          const prevById = new Map(prev.map((r) => [r.id, r]));
+          const nextReqs = data.requests!.map((r) => {
+            const old = prevById.get(r.id);
+            return {
+              ...r,
+              letterFileUrl: r.letterFileUrl ?? old?.letterFileUrl,
+              signedLetterFileUrl:
+                r.signedLetterFileUrl ?? old?.signedLetterFileUrl,
+              adminSignatureUrl:
+                r.adminSignatureUrl ?? old?.adminSignatureUrl,
+            };
+          });
+          setSelectedRequest((curr) =>
+            curr ? nextReqs.find((r) => r.id === curr.id) ?? null : null
+          );
+          return nextReqs;
+        });
         if (activeView === "requests") {
-          setSeenRequestIds(new Set(nextReqs.map((r) => r.id)));
+          setSeenRequestIds(new Set(data.requests.map((r) => r.id)));
         }
       }
       if (data.members) {
+        setMembers((prev) => {
+          const prevByEmail = new Map(
+            prev.map((m) => [m.email.toLowerCase(), m])
+          );
+          const nextMembers = data.members!.map((m) => ({
+            ...m,
+            idCardUrl:
+              m.idCardUrl ?? prevByEmail.get(m.email.toLowerCase())?.idCardUrl,
+          }));
+          setSelectedMember((curr) =>
+            curr
+              ? nextMembers.find(
+                  (m) => m.email.toLowerCase() === curr.email.toLowerCase()
+                ) ?? null
+              : null
+          );
+          return nextMembers;
+        });
         const nextMembers = data.members;
-        setMembers(nextMembers);
-        setSelectedMember((prev) =>
-          prev
-            ? nextMembers.find(
-                (m) => m.email.toLowerCase() === prev.email.toLowerCase()
-              ) ?? null
-            : null
-        );
         setSeenMemberIds((prev) => {
           if (prev.size === 0) {
             return new Set(nextMembers.map((m) => m.email));
@@ -424,6 +447,134 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
       cancelled = true;
     };
   }, []);
+
+  const fetchingAttachmentIdsRef = useRef<Set<string>>(new Set());
+
+  const ensureRequestAttachment = useCallback(async (requestId: string) => {
+    if (!requestId || fetchingAttachmentIdsRef.current.has(requestId)) return;
+    fetchingAttachmentIdsRef.current.add(requestId);
+    try {
+      const res = await fetch(
+        `/api/admin/requests?attachmentId=${encodeURIComponent(requestId)}`,
+        { cache: "no-store", credentials: "same-origin" }
+      );
+      if (!res.ok) return;
+      const payload = (await res.json()) as {
+        attachment?: {
+          letterFileUrl?: string;
+          signedLetterFileUrl?: string;
+          adminSignatureUrl?: string;
+        };
+      };
+      const att = payload.attachment;
+      if (!att) return;
+      setRequests((prev) =>
+        prev.map((r) =>
+          r.id === requestId
+            ? {
+                ...r,
+                letterFileUrl: att.letterFileUrl ?? r.letterFileUrl,
+                signedLetterFileUrl:
+                  att.signedLetterFileUrl ?? r.signedLetterFileUrl,
+                adminSignatureUrl: att.adminSignatureUrl ?? r.adminSignatureUrl,
+              }
+            : r
+        )
+      );
+      setSelectedRequest((curr) =>
+        curr && curr.id === requestId
+          ? {
+              ...curr,
+              letterFileUrl: att.letterFileUrl ?? curr.letterFileUrl,
+              signedLetterFileUrl:
+                att.signedLetterFileUrl ?? curr.signedLetterFileUrl,
+              adminSignatureUrl: att.adminSignatureUrl ?? curr.adminSignatureUrl,
+            }
+          : curr
+      );
+      setPreviewModal((curr) => {
+        if (!curr || curr.requestId !== requestId) return curr;
+        const resolvedUrl =
+          att.signedLetterFileUrl || att.letterFileUrl || curr.url;
+        return resolvedUrl
+          ? {
+              ...curr,
+              url: resolvedUrl,
+              isImage: resolvedUrl.startsWith("data:image/"),
+            }
+          : curr;
+      });
+    } catch {
+      // Ignore transient attachment fetch failure
+    } finally {
+      fetchingAttachmentIdsRef.current.delete(requestId);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedRequest) return;
+    const hasDoc = Boolean(
+      selectedRequest.letterFileUrl || selectedRequest.signedLetterFileUrl
+    );
+    const mayHaveDoc = Boolean(
+      selectedRequest.letterFileName ||
+        selectedRequest.signedLetterFileName ||
+        selectedRequest.approvedAt
+    );
+    if (!hasDoc && mayHaveDoc) {
+      void ensureRequestAttachment(selectedRequest.id);
+    }
+  }, [selectedRequest, ensureRequestAttachment]);
+
+  useEffect(() => {
+    if (!previewModal?.requestId) return;
+    const linked = requests.find((r) => r.id === previewModal.requestId);
+    const hasDoc = Boolean(
+      previewModal.url ||
+        linked?.letterFileUrl ||
+        linked?.signedLetterFileUrl
+    );
+    if (!hasDoc) {
+      void ensureRequestAttachment(previewModal.requestId);
+    }
+  }, [previewModal, requests, ensureRequestAttachment]);
+
+  useEffect(() => {
+    if (!selectedMember?.email || selectedMember.idCardUrl) return;
+    const memberEmail = selectedMember.email;
+    let cancelled = false;
+    async function loadIdCard() {
+      try {
+        const res = await fetch(
+          `/api/admin/users?email=${encodeURIComponent(memberEmail)}`,
+          { cache: "no-store", credentials: "same-origin" }
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { idCardUrl?: string | null };
+        if (!cancelled && data.idCardUrl) {
+          const url = data.idCardUrl;
+          setMembers((prev) =>
+            prev.map((m) =>
+              m.email.toLowerCase() === memberEmail.toLowerCase()
+                ? { ...m, idCardUrl: url }
+                : m
+            )
+          );
+          setSelectedMember((curr) =>
+            curr && curr.email.toLowerCase() === memberEmail.toLowerCase()
+              ? { ...curr, idCardUrl: url }
+              : curr
+          );
+        }
+      } catch {
+        // Ignore transient ID card fetch failure
+      }
+    }
+    void loadIdCard();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMember?.email, selectedMember?.idCardUrl]);
 
   const hasLoadedOverviewRef = useRef(false);
   const [hasLoadedOverview, setHasLoadedOverview] = useState(false);
@@ -652,10 +803,14 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
   function openSignatureModal(requestId: string) {
     const request = requests.find((r) => r.id === requestId);
     if (!request) return;
-    if (request.letterFileUrl) {
-      const url = request.signedLetterFileUrl || request.letterFileUrl;
+    if (request.letterFileUrl || request.letterFileName) {
+      const url = request.signedLetterFileUrl || request.letterFileUrl || "";
       setPreviewDrawMode(
-        !(request.signedLetterFileUrl || request.adminSignatureUrl)
+        !(
+          request.signedLetterFileUrl ||
+          request.adminSignatureUrl ||
+          request.signedLetterFileName
+        )
       );
       setPreviewModal({
         title: `Request Letter · ${request.requestCode}`,
@@ -665,6 +820,9 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
         fileName: request.signedLetterFileName || request.letterFileName,
         requestId: request.id,
       });
+      if (!url) {
+        void ensureRequestAttachment(request.id);
+      }
       return;
     }
     void handleUpdateRequestStatus(request.id, "Approved");
@@ -2666,21 +2824,20 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                   {req.startDate} &rarr; {req.dueDate}
                                   {req.reason ? ` · "${req.reason}"` : ""}
                                 </p>
-                                {req.letterFileName && req.letterFileUrl && (
+                                {req.letterFileName && (
                                   <button
                                     type="button"
                                     onClick={() => {
                                       setPreviewDrawMode(false);
+                                      const url =
+                                        req.signedLetterFileUrl ||
+                                        req.letterFileUrl ||
+                                        "";
                                       setPreviewModal({
                                         title: `Request Letter · ${req.requestCode}`,
                                         subtitle: `${req.borrowerName} — ${req.equipmentName}`,
-                                        url:
-                                          req.signedLetterFileUrl ||
-                                          req.letterFileUrl!,
-                                        isImage: (
-                                          req.signedLetterFileUrl ||
-                                          req.letterFileUrl!
-                                        ).startsWith("data:image/"),
+                                        url,
+                                        isImage: url.startsWith("data:image/"),
                                         fileName:
                                           req.signedLetterFileName ||
                                           req.letterFileName,
@@ -2689,7 +2846,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                     }}
                                     className={`mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition ${
                                       req.signedLetterFileUrl ||
-                                      req.adminSignatureUrl
+                                      req.adminSignatureUrl ||
+                                      req.signedLetterFileName
                                         ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                                         : "border-amber-200 bg-amber-50 text-[#b57917] hover:bg-amber-100"
                                     }`}
@@ -2698,7 +2856,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                       View Letter: {req.letterFileName}
                                     </span>
                                     {(req.signedLetterFileUrl ||
-                                      req.adminSignatureUrl) && (
+                                      req.adminSignatureUrl ||
+                                      req.signedLetterFileName) && (
                                       <span className="rounded-full bg-emerald-600 px-1.5 py-0.2 text-[9px] font-bold text-white">
                                         Signed
                                       </span>
@@ -3083,23 +3242,22 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                 : ""}
                               {req.reason ? ` · Reason: "${req.reason}"` : ""}
                             </p>
-                            {req.letterFileName && req.letterFileUrl && (
+                            {req.letterFileName && (
                               <div className="pt-1">
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setPreviewDrawMode(false);
+                                    const url =
+                                      req.signedLetterFileUrl ||
+                                      req.letterFileUrl ||
+                                      "";
                                     setPreviewModal({
                                       title: `Request Letter · ${req.requestCode}`,
                                       subtitle: `${req.borrowerName} — ${req.equipmentName}`,
-                                      url:
-                                        req.signedLetterFileUrl ||
-                                        req.letterFileUrl!,
-                                      isImage: (
-                                        req.signedLetterFileUrl ||
-                                        req.letterFileUrl!
-                                      ).startsWith("data:image/"),
+                                      url,
+                                      isImage: url.startsWith("data:image/"),
                                       fileName:
                                         req.signedLetterFileName ||
                                         req.letterFileName,
@@ -3108,7 +3266,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                   }}
                                   className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                                     req.signedLetterFileUrl ||
-                                    req.adminSignatureUrl
+                                    req.adminSignatureUrl ||
+                                    req.signedLetterFileName
                                       ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                                       : "border-amber-200 bg-amber-50 text-[#b57917] hover:bg-amber-100"
                                   }`}
@@ -3117,7 +3276,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                     View Attached Letter ({req.letterFileName})
                                   </span>
                                   {(req.signedLetterFileUrl ||
-                                    req.adminSignatureUrl) && (
+                                    req.adminSignatureUrl ||
+                                    req.signedLetterFileName) && (
                                     <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
                                       Signed
                                     </span>
@@ -3299,23 +3459,23 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                       ? ` (${req.pickupTime} – ${req.dueTime})`
                                       : ""}
                                   </p>
-                                  {req.letterFileName && req.letterFileUrl && (
+                                  {req.letterFileName && (
                                     <div className="pt-1">
                                       <button
                                         type="button"
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           setPreviewDrawMode(false);
+                                          const url =
+                                            req.signedLetterFileUrl ||
+                                            req.letterFileUrl ||
+                                            "";
                                           setPreviewModal({
                                             title: `Request Letter · ${req.requestCode}`,
                                             subtitle: `${req.borrowerName} — ${req.equipmentName}`,
-                                            url:
-                                              req.signedLetterFileUrl ||
-                                              req.letterFileUrl!,
-                                            isImage: (
-                                              req.signedLetterFileUrl ||
-                                              req.letterFileUrl!
-                                            ).startsWith("data:image/"),
+                                            url,
+                                            isImage:
+                                              url.startsWith("data:image/"),
                                             fileName:
                                               req.signedLetterFileName ||
                                               req.letterFileName,
@@ -3324,7 +3484,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                         }}
                                         className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                                           req.signedLetterFileUrl ||
-                                          req.adminSignatureUrl
+                                          req.adminSignatureUrl ||
+                                          req.signedLetterFileName
                                             ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                                             : "border-amber-200 bg-amber-50 text-[#b57917] hover:bg-amber-100"
                                         }`}
@@ -3333,7 +3494,8 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                           View Attached Letter ({req.letterFileName})
                                         </span>
                                         {(req.signedLetterFileUrl ||
-                                          req.adminSignatureUrl) && (
+                                          req.adminSignatureUrl ||
+                                          req.signedLetterFileName) && (
                                           <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
                                             Signed
                                           </span>
@@ -4512,7 +4674,14 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                 </div>
 
                 <div className="mt-4 flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 p-4">
-                  {previewDrawMode && linkedReq ? (
+                  {!activeUrl ? (
+                    <div className="flex flex-col items-center justify-center py-12 text-center">
+                      <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-300 border-t-[#111c2d]" />
+                      <p className="mt-2.5 text-xs font-medium text-slate-500">
+                        Loading attached letter...
+                      </p>
+                    </div>
+                  ) : previewDrawMode && linkedReq ? (
                     <div className="w-full">
                       <LetterAnnotator
                         key={`preview-${linkedReq.id}`}
@@ -5032,9 +5201,17 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                       }}
                     />
                   ) : !letterUrl && !selectedRequest.signedLetterFileUrl ? (
-                    <p className="text-xs text-slate-500">
-                      No letter or file was attached to this request.
-                    </p>
+                    selectedRequest.letterFileName ||
+                    selectedRequest.signedLetterFileName ? (
+                      <div className="flex items-center gap-2 py-4 text-xs text-slate-500">
+                        <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-[#111c2d]" />
+                        <span>Loading attached letter...</span>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">
+                        No letter or file was attached to this request.
+                      </p>
+                    )
                   ) : selectedRequest.signedLetterFileUrl?.startsWith(
                       "data:application/pdf"
                     ) ? (

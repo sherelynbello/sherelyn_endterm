@@ -5,6 +5,7 @@ import {
   adjustEquipmentUnits,
   getAdminOverviewPayload,
   getEquipmentById,
+  getRequestAttachment,
   getRequestById,
   listRequests,
   recordAuditLog,
@@ -29,6 +30,25 @@ const VALID_STATUSES: RequestStatus[] = [
   "Declined",
   "Returned",
 ];
+
+export async function GET(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+  const attachmentId = (
+    request.nextUrl.searchParams.get("attachmentId") ?? ""
+  ).trim();
+  if (!attachmentId) {
+    return NextResponse.json(
+      { error: "attachmentId is required." },
+      { status: 400 }
+    );
+  }
+  const attachment = await getRequestAttachment(attachmentId);
+  if (!attachment) {
+    return NextResponse.json({ error: "Request not found." }, { status: 404 });
+  }
+  return NextResponse.json({ attachment });
+}
 
 export async function PATCH(request: NextRequest) {
   const session = await requireEquipmentAdmin(request);
