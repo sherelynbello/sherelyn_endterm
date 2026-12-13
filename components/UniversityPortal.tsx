@@ -2182,9 +2182,11 @@ export default function UniversityPortal({
   }
 
   function handleIdCardPick(event: React.ChangeEvent<HTMLInputElement>) {
-    readImageAsDataUrl(event.target.files?.[0], async (dataUrl) => {
-      setIdCardUrl(dataUrl);
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    readImageAsDataUrl(file, async (dataUrl) => {
       if (!dataUrl) {
+        setIdCardUrl(undefined);
         setIdScanStatus("idle");
         setIdScanMessage("");
         return;
@@ -2192,11 +2194,26 @@ export default function UniversityPortal({
 
       setIsScanningId(true);
       setIdScanStatus("scanning");
-      setIdScanMessage("Scanning JDJS University ID card...");
+      setIdScanMessage("Scanning & verifying JDJS University ID card...");
+      setProfileErrors((prev) => ({ ...prev, idCard: "" }));
 
       try {
         const result = await scanUniversityIdImage(dataUrl);
-        if (result.detectedRole && !memberRole) {
+        if (!result.isUniversityId || !result.detectedId) {
+          setIdCardUrl(undefined);
+          setIdScanStatus("unrecognized");
+          const rejectMsg =
+            "Only a verified JDJS University ID card (showing JDJS University and your ID Number) can be uploaded.";
+          setIdScanMessage(rejectMsg);
+          setProfileErrors((prev) => ({ ...prev, idCard: rejectMsg }));
+          setToast({ type: "error", text: rejectMsg });
+          return;
+        }
+
+        setIdCardUrl(dataUrl);
+        profileKeyRef.current = null;
+
+        if (result.detectedRole) {
           setMemberRole(result.detectedRole);
           setProfileErrors((prev) => ({ ...prev, memberRole: "" }));
         }
@@ -2206,33 +2223,17 @@ export default function UniversityPortal({
           setProfileErrors((prev) => ({ ...prev, course: "" }));
         }
 
-        if (result.detectedId || result.detectedCourse) {
-          if (result.detectedId) {
-            setMemberId(result.detectedId);
-            setProfileErrors((prev) => ({ ...prev, memberId: "" }));
-          }
-          setIdScanStatus(
-            result.isUniversityId || result.detectedId
-              ? "verified"
-              : "unrecognized"
-          );
-          const filledParts = [
-            result.detectedId ? `ID #${result.detectedId}` : null,
-            result.detectedCourse ? result.detectedCourse : null,
-          ]
-            .filter(Boolean)
-            .join(" · ");
-          setIdScanMessage(
-            result.isUniversityId
-              ? `JDJS University ID verified! Auto-filled ${filledParts}.`
-              : `Auto-detected ${filledParts}.`
-          );
-        } else {
-          setIdScanStatus("unrecognized");
-          setIdScanMessage(
-            "ID photo uploaded, but the ID number could not be auto-read. Please verify or enter your ID number above."
-          );
-        }
+        setMemberId(result.detectedId);
+        setProfileErrors((prev) => ({ ...prev, memberId: "", idCard: "" }));
+        setIdScanStatus("verified");
+        const filledParts = [
+          `ID #${result.detectedId}`,
+          result.detectedRole ?? null,
+          result.detectedCourse ?? null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        setIdScanMessage(`JDJS University ID verified! Auto-filled ${filledParts}.`);
       } finally {
         setIsScanningId(false);
       }

@@ -168,14 +168,6 @@ function detectCourseOrDepartment(
     { keywords: ["IT OFFICE", "MIS"], value: "IT & MIS Office" },
   ];
 
-  if (role === "Faculty") {
-    for (const entry of facultyMatches) {
-      if (entry.keywords.some((kw) => upper.includes(kw))) {
-        return entry.value;
-      }
-    }
-  }
-
   if (role === "Staff") {
     for (const entry of staffOffices) {
       if (entry.keywords.some((kw) => upper.includes(kw))) {
@@ -209,12 +201,13 @@ function detectCourseOrDepartment(
 
 function parseIdText(text: string): IdScanResult {
   const upper = text.toUpperCase();
-  const isUniversityId =
+  const hasJdjsBrand =
     upper.includes("JDJS") ||
-    upper.includes("UNIVERSITY") ||
-    upper.includes("ID NUMBER") ||
-    upper.includes("STUDENT") ||
+    upper.includes("LEARN GROW ACHIEVE");
+  const hasIdLabel = /\bID\s*(?:NO\.?|NUMBER|NUM|#)?\b/.test(upper);
+  const hasRole =
     upper.includes("FACULTY") ||
+    upper.includes("STUDENT") ||
     upper.includes("STAFF");
 
   let detectedRole: MemberRole | null = null;
@@ -233,11 +226,12 @@ function parseIdText(text: string): IdScanResult {
     /ID\s*(?:NO\.?|NUMBER|NUM|#|:)?\s*[:\-]?\s*(\d{4,10})/
   );
   if (labeledMatch?.[1]) {
+    const isUniversityId = hasJdjsBrand && (hasIdLabel || hasRole);
     return {
       detectedId: labeledMatch[1],
       detectedRole,
       detectedCourse,
-      isUniversityId: true,
+      isUniversityId,
       rawText: text,
     };
   }
@@ -245,6 +239,7 @@ function parseIdText(text: string): IdScanResult {
   // Next prefer typical university ID numbers starting with 20xx (6-10 digits)
   const yearIdMatch = upper.match(/\b(20\d{4,8})\b/);
   if (yearIdMatch?.[1]) {
+    const isUniversityId = hasJdjsBrand && (hasIdLabel || hasRole);
     return {
       detectedId: yearIdMatch[1],
       detectedRole,
@@ -257,6 +252,7 @@ function parseIdText(text: string): IdScanResult {
   // Fallback: any 6-10 digit number on the card
   const genericIdMatch = upper.match(/\b(\d{6,10})\b/);
   if (genericIdMatch?.[1]) {
+    const isUniversityId = hasJdjsBrand && (hasIdLabel || hasRole);
     return {
       detectedId: genericIdMatch[1],
       detectedRole,
@@ -270,7 +266,7 @@ function parseIdText(text: string): IdScanResult {
     detectedId: null,
     detectedRole,
     detectedCourse,
-    isUniversityId,
+    isUniversityId: false,
     rawText: text,
   };
 }
