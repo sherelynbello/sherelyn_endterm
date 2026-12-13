@@ -201,6 +201,15 @@ export async function POST(request: Request) {
       if (!member) {
         return { status: 404, body: { error: "Account not found." } };
       }
+      if (member.deactivated) {
+        return {
+          status: 403,
+          body: {
+            error:
+              "This account has been deactivated. Contact the administrator to reactivate.",
+          },
+        };
+      }
 
       if (await hasPendingAccountRequest(email)) {
         return {
@@ -217,17 +226,34 @@ export async function POST(request: Request) {
         return { status: 404, body: { error: "Equipment item not found." } };
       }
 
-      if (item.condition === "Under Maintenance") {
+      if (
+        item.condition === "Under Maintenance" ||
+        item.condition === "Needs Repair"
+      ) {
         return {
           status: 409,
           body: {
-            error: `"${item.name}" is currently under maintenance and cannot be borrowed or requested.`,
+            error:
+              item.condition === "Needs Repair"
+                ? `"${item.name}" is currently marked Needs Repair and cannot be borrowed or requested.`
+                : `"${item.name}" is currently under maintenance and cannot be borrowed or requested.`,
           },
         };
       }
 
       const allRequests = await listRequests();
       if (item.category === "Campus Facilities") {
+        const hasActiveApprovedBooking = allRequests.some(
+          (r) => r.equipmentId === equipmentId && r.status === "Approved"
+        );
+        if (item.availableUnits <= 0 && !hasActiveApprovedBooking) {
+          return {
+            status: 409,
+            body: {
+              error: `"${item.name}" is currently marked unavailable.`,
+            },
+          };
+        }
         const conflict = allRequests.find(
           (r) =>
             r.equipmentId === equipmentId &&
@@ -266,10 +292,8 @@ export async function POST(request: Request) {
         letterFileUrl,
         startDate,
         dueDate,
-        pickupTime:
-          type === "Reserve" || type === "Request" ? pickupTime : undefined,
-        dueTime:
-          type === "Reserve" || type === "Request" ? dueTime : undefined,
+        pickupTime: pickupTime || undefined,
+        dueTime: dueTime || undefined,
       });
 
       await recordAuditLog({
@@ -337,6 +361,16 @@ export async function DELETE(request: Request) {
           status: 200,
           body: {
             message: "Request already cancelled.",
+            ...(await getUserPayload(email)),
+          },
+        };
+      }
+
+      if (existing.status !== "Pending") {
+        return {
+          status: 409,
+          body: {
+            error: "Only pending requests can be cancelled.",
             ...(await getUserPayload(email)),
           },
         };

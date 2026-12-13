@@ -24,6 +24,8 @@ interface CreateEquipmentPayload {
   totalUnits?: number;
   availableUnits?: number;
   imageUrl?: string | null;
+  adminName?: string;
+  adminEmail?: string;
 }
 
 interface UpdateEquipmentPayload extends CreateEquipmentPayload {
@@ -32,6 +34,8 @@ interface UpdateEquipmentPayload extends CreateEquipmentPayload {
 
 interface DeleteEquipmentPayload {
   id?: string;
+  adminName?: string;
+  adminEmail?: string;
 }
 
 const VALID_CONDITIONS: EquipmentCondition[] = [
@@ -129,12 +133,16 @@ export async function POST(request: Request) {
         imageUrl,
       });
 
+      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
+      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const isFacility = category === "Campus Facilities";
+
       await recordAuditLog({
-        actorName: "Equipment Admin",
-        actorEmail: "admin@jdjs.edu",
+        actorName: adminName,
+        actorEmail: adminEmail,
         actorRole: "Admin",
         category: "Inventory",
-        action: "Equipment Added",
+        action: isFacility ? "Facility Added" : "Equipment Added",
         target: `${serialCode} · ${name}`,
         details: `Added ${Math.floor(totalUnits)} unit(s) under ${category} (${condition}).`,
       });
@@ -142,7 +150,9 @@ export async function POST(request: Request) {
       return {
         status: 201,
         body: {
-          message: `Added "${name}" (${serialCode}) to inventory.`,
+          message: `Added "${name}" (${serialCode}) to ${
+            isFacility ? "campus facilities" : "inventory"
+          }.`,
           ...(await getAdminOverviewPayload()),
         },
       };
@@ -161,6 +171,7 @@ export async function PATCH(request: Request) {
     "admin:equipment:update",
     parsed.rawBody,
     async () => {
+      try {
       const id = (parsed.data.id ?? "").trim();
       if (!id) {
         return { status: 400, body: { error: "Equipment ID is required." } };
@@ -245,12 +256,16 @@ export async function PATCH(request: Request) {
         image_url: nextImageUrl,
       });
 
+      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
+      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const isFacility = category === "Campus Facilities";
+
       await recordAuditLog({
-        actorName: "Equipment Admin",
-        actorEmail: "admin@jdjs.edu",
+        actorName: adminName,
+        actorEmail: adminEmail,
         actorRole: "Admin",
         category: "Inventory",
-        action: "Equipment Updated",
+        action: isFacility ? "Facility Updated" : "Equipment Updated",
         target: `${serialCode} · ${name}`,
         details: `Condition: ${condition}, Available: ${Math.floor(availableUnits)}/${Math.floor(totalUnits)}.`,
       });
@@ -262,6 +277,14 @@ export async function PATCH(request: Request) {
           ...(await getAdminOverviewPayload()),
         },
       };
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Unable to update equipment.";
+        return {
+          status: 500,
+          body: { error: msg },
+        };
+      }
     }
   );
 }
@@ -277,6 +300,7 @@ export async function DELETE(request: Request) {
     "admin:equipment:delete",
     parsed.rawBody,
     async () => {
+      try {
       const id = (parsed.data.id ?? "").trim();
       if (!id) {
         return { status: 400, body: { error: "Equipment ID is required." } };
@@ -309,12 +333,16 @@ export async function DELETE(request: Request) {
       await deleteRequestsByEquipment(id);
       await deleteEquipmentItem(id);
 
+      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
+      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const isFacility = existing.category === "Campus Facilities";
+
       await recordAuditLog({
-        actorName: "Equipment Admin",
-        actorEmail: "admin@jdjs.edu",
+        actorName: adminName,
+        actorEmail: adminEmail,
         actorRole: "Admin",
         category: "Inventory",
-        action: "Equipment Removed",
+        action: isFacility ? "Facility Removed" : "Equipment Removed",
         target: `${existing.serialCode} · ${existing.name}`,
         details: `Removed from ${existing.category}.`,
       });
@@ -322,10 +350,20 @@ export async function DELETE(request: Request) {
       return {
         status: 200,
         body: {
-          message: `Removed "${existing.name}" from inventory.`,
+          message: `Removed "${existing.name}" from ${
+            isFacility ? "campus facilities" : "inventory"
+          }.`,
           ...(await getAdminOverviewPayload()),
         },
       };
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Unable to remove equipment.";
+        return {
+          status: 500,
+          body: { error: msg },
+        };
+      }
     }
   );
 }

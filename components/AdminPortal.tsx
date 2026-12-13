@@ -1,13 +1,15 @@
 "use client";
 
 import Image from "next/image";
-import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CustomDropdown from "@/components/CustomDropdown";
 import LetterAnnotator from "@/components/LetterAnnotator";
 import SignaturePad from "@/components/SignaturePad";
 import { createIdempotencyKey, sendIdempotent } from "@/lib/idempotent-fetch";
-import { getEquipmentPhotoUrl } from "@/lib/equipment-photos";
+import {
+  getEquipmentPhotoUrl,
+  parseEquipmentNumericId,
+} from "@/lib/equipment-photos";
 import {
   type AccountActionRequest,
   type AuditLogCategory,
@@ -16,7 +18,6 @@ import {
   type EquipmentCondition,
   type EquipmentItem,
   type EquipmentRequestItem,
-  MEMBER_ROLES,
   type MemberRole,
   type RequestStatus,
 } from "@/lib/university-store";
@@ -83,6 +84,15 @@ const CATEGORY_OPTIONS = EQUIPMENT_CATEGORIES.map((c) => ({
   label: c,
 }));
 
+const ADMIN_DEACTIVATE_REASONS = [
+  "Unreturned or overdue equipment",
+  "Policy or borrowing rule violation",
+  "Graduated / Transferred",
+  "Duplicate account",
+  "Suspected unauthorized access",
+  "Other",
+];
+
 function getInitials(name: string): string {
   return name
     .split(" ")
@@ -128,7 +138,8 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [auditSearch, setAuditSearch] = useState("");
   const [auditCategoryFilter, setAuditCategoryFilter] = useState<"All" | AuditLogCategory>("All");
-  const [graphMode, setGraphMode] = useState<"weekly" | "category">("weekly");
+  const [graphMode, setGraphMode] = useState<"weekly" | "category" | "repair">("weekly");
+  const [selectedChartDate, setSelectedChartDate] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -151,12 +162,24 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
   const [memberSearch, setMemberSearch] = useState("");
   const [memberStatusFilter, setMemberStatusFilter] = useState<"All" | "Active" | "Deactivated">("All");
   const [memberRoleFilter, setMemberRoleFilter] = useState<"All" | MemberRole>("All");
+  const [memberCourseFilter, setMemberCourseFilter] = useState<string>("All");
 
   // Detail Modals
   const [selectedRequest, setSelectedRequest] = useState<EquipmentRequestItem | null>(null);
   const [selectedMember, setSelectedMember] = useState<AdminMemberRecord | null>(null);
   const [selectedEquipment, setSelectedEquipment] = useState<EquipmentItem | null>(null);
   const [selectedAuditLog, setSelectedAuditLog] = useState<AuditLogEntry | null>(null);
+  const [deactivatingMember, setDeactivatingMember] =
+    useState<AdminMemberRecord | null>(null);
+  const [deactivateReasons, setDeactivateReasons] = useState<string[]>([]);
+  const [deactivateNote, setDeactivateNote] = useState("");
+  const [deactivateError, setDeactivateError] = useState<string | null>(null);
+  const [decliningRequest, setDecliningRequest] =
+    useState<EquipmentRequestItem | null>(null);
+  const [declineReasonText, setDeclineReasonText] = useState("");
+  const [declineReasonError, setDeclineReasonError] = useState<string | null>(
+    null
+  );
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [readAdminNotifIds, setReadAdminNotifIds] = useState<Set<string>>(new Set());
   const [seenRequestIds, setSeenRequestIds] = useState<Set<string>>(new Set());
@@ -203,16 +226,101 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
   } | null>(null);
   const [signatureDataUrl, setSignatureDataUrl] = useState<string | null>(null);
 
+  const applyOverviewData = useCallback(
+    (data: OverviewResponse, activeView?: AdminView) => {
+      if (data.equipment) {
+        const nextEq = data.equipment;
+        setEquipment(nextEq);
+        setSelectedEquipment((prev) =>
+          prev ? nextEq.find((e) => e.id === prev.id) ?? null : null
+        );
+        setSeenEquipmentIds((prev) =>
+          prev.size === 0 || activeView === "inventory"
+            ? new Set(nextEq.map((e) => e.id))
+            : prev
+        );
+      }
+      if (data.requests) {
+        const nextReqs = data.requests;
+        setRequests(nextReqs);
+        setSelectedRequest((prev) =>
+          prev ? nextReqs.find((r) => r.id === prev.id) ?? null : null
+        );
+        if (activeView === "requests") {
+          setSeenRequestIds(new Set(nextReqs.map((r) => r.id)));
+        }
+      }
+      if (data.members) {
+        const nextMembers = data.members;
+        setMembers(nextMembers);
+        setSelectedMember((prev) =>
+          prev
+            ? nextMembers.find(
+                (m) => m.email.toLowerCase() === prev.email.toLowerCase()
+              ) ?? null
+            : null
+        );
+        setSeenMemberIds((prev) => {
+          if (prev.size === 0) {
+            return new Set(nextMembers.map((m) => m.email));
+          }
+          if (activeView === "members") {
+            const next = new Set(prev);
+            for (const m of nextMembers) next.add(m.email);
+            for (const a of data.accountRequests ?? []) next.add(a.id);
+            return next;
+          }
+          return prev;
+        });
+      }
+      if (data.accountRequests) {
+        const nextAcc = data.accountRequests;
+        setAccountRequests(nextAcc);
+        if (activeView === "members") {
+          setSeenMemberIds((prev) => {
+            const next = new Set(prev);
+            for (const a of nextAcc) next.add(a.id);
+            return next;
+          });
+        }
+      }
+      if (data.auditLogs) {
+        const nextLogs = data.auditLogs;
+        setAuditLogs(nextLogs);
+        setSeenAuditLogIds((prev) =>
+          prev.size === 0 || activeView === "audit"
+            ? new Set(nextLogs.map((l) => l.id))
+            : prev
+        );
+      }
+    },
+    []
+  );
+
+  function switchAdminView(nextView: AdminView) {
+    setView(nextView);
+    if (nextView === "requests") {
+      setSeenRequestIds(new Set(requests.map((r) => r.id)));
+    } else if (nextView === "inventory") {
+      setSeenEquipmentIds(new Set(equipment.map((e) => e.id)));
+    } else if (nextView === "members") {
+      setSeenMemberIds(
+        new Set([
+          ...members.map((m) => m.email),
+          ...accountRequests.map((a) => a.id),
+        ])
+      );
+    } else if (nextView === "audit") {
+      setSeenAuditLogIds(new Set(auditLogs.map((l) => l.id)));
+    }
+  }
+
   const loadOverview = useCallback(async () => {
     try {
       const res = await fetch("/api/admin/overview", { cache: "no-store" });
       if (!res.ok) throw new Error("Failed to fetch admin overview.");
       const data = (await res.json()) as OverviewResponse;
-      if (data.equipment) setEquipment(data.equipment);
-      if (data.requests) setRequests(data.requests);
-      if (data.members) setMembers(data.members);
-      if (data.accountRequests) setAccountRequests(data.accountRequests);
-      if (data.auditLogs) setAuditLogs(data.auditLogs);
+      applyOverviewData(data, view);
     } catch {
       setNotice({
         type: "error",
@@ -221,7 +329,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyOverviewData, view]);
 
   useEffect(() => {
     let cancelled = false;
@@ -301,20 +409,18 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     [adminNotifications, readAdminNotifIds]
   );
 
-  function applyOverviewData(data: OverviewResponse) {
-    if (data.equipment) setEquipment(data.equipment);
-    if (data.requests) setRequests(data.requests);
-    if (data.members) setMembers(data.members);
-    if (data.accountRequests) setAccountRequests(data.accountRequests);
-    if (data.auditLogs) setAuditLogs(data.auditLogs);
-  }
-
   function toggleSidebar() {
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
       setMobileMenuOpen((prev) => !prev);
     } else {
       setSidebarHidden((prev) => !prev);
     }
+  }
+
+  function openDeclineRequestModal(req: EquipmentRequestItem) {
+    setDecliningRequest(req);
+    setDeclineReasonText("");
+    setDeclineReasonError(null);
   }
 
   async function handleUpdateRequestStatus(
@@ -324,8 +430,9 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       fileName?: string;
       dataUrl?: string;
       signatureOverlayUrl?: string;
-    }
-  ) {
+    },
+    declineReason?: string
+  ): Promise<boolean> {
     setBusyId(requestId);
     setNotice(null);
     try {
@@ -335,10 +442,12 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
         {
           requestId,
           status,
-          approvedBy: status === "Approved" ? admin.fullName : undefined,
+          approvedBy: admin.fullName,
+          adminEmail: admin.email,
           signedLetterFileName: signedDoc?.fileName,
           signedLetterFileUrl: signedDoc?.dataUrl,
           adminSignatureUrl: signedDoc?.signatureOverlayUrl,
+          declineReason,
         },
         createIdempotencyKey()
       );
@@ -347,7 +456,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
           type: "error",
           message: res.data.error ?? "Failed to update request status.",
         });
-        return;
+        return false;
       }
       applyOverviewData(res.data);
       if (selectedRequest && selectedRequest.id === requestId) {
@@ -361,8 +470,10 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
             ? "Signed document saved."
             : res.data.message ?? `Request updated to ${status}.`,
       });
+      return true;
     } catch {
       setNotice({ type: "error", message: "Network error updating request." });
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -370,10 +481,23 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
 
   function openSignatureModal(requestId: string) {
     const request = requests.find((r) => r.id === requestId);
-    if (request) {
-      setSignatureModal({ requestId, request });
-      setSignatureDataUrl(null);
+    if (!request) return;
+    if (request.letterFileUrl) {
+      const url = request.signedLetterFileUrl || request.letterFileUrl;
+      setPreviewDrawMode(
+        !(request.signedLetterFileUrl || request.adminSignatureUrl)
+      );
+      setPreviewModal({
+        title: `Request Letter · ${request.requestCode}`,
+        subtitle: `${request.borrowerName} — ${request.equipmentName}`,
+        url,
+        isImage: url.startsWith("data:image/"),
+        fileName: request.signedLetterFileName || request.letterFileName,
+        requestId: request.id,
+      });
+      return;
     }
+    void handleUpdateRequestStatus(request.id, "Approved");
   }
 
   async function approveWithSignature() {
@@ -390,12 +514,19 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     setSignatureDataUrl(null);
   }
 
-  function openAddEquipmentModal() {
+  function openAddEquipmentModal(defaultCategory?: string) {
+    const resolvedCategory =
+      defaultCategory ??
+      (invScopeFilter === "Facilities"
+        ? "Campus Facilities"
+        : invCategoryFilter !== "All" && invCategoryFilter !== "Campus Facilities"
+        ? invCategoryFilter
+        : EQUIPMENT_CATEGORIES[0]);
     setEditingItem(null);
     setEqName("");
     setEqBrandModel("");
     setEqSerialCode("");
-    setEqCategory(EQUIPMENT_CATEGORIES[0]);
+    setEqCategory(resolvedCategory);
     setEqLocation("");
     setEqCondition("Good");
     setEqTotalUnits("1");
@@ -487,6 +618,8 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
             totalUnits,
             availableUnits,
             imageUrl: eqImageUrl.trim() || null,
+            adminName: admin.fullName,
+            adminEmail: admin.email,
           }
         : {
             name: eqName.trim(),
@@ -498,6 +631,8 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
             totalUnits,
             availableUnits,
             imageUrl: eqImageUrl.trim() || null,
+            adminName: admin.fullName,
+            adminEmail: admin.email,
           };
 
       const res = await sendIdempotent<OverviewResponse>(
@@ -532,7 +667,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       const res = await sendIdempotent<OverviewResponse>(
         "/api/admin/equipment",
         "DELETE",
-        { id: item.id },
+        { id: item.id, adminName: admin.fullName, adminEmail: admin.email },
         createIdempotencyKey()
       );
       if (!res.ok) {
@@ -554,17 +689,34 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     }
   }
 
+  function openDeactivateMemberModal(member: AdminMemberRecord) {
+    setDeactivatingMember(member);
+    setDeactivateReasons([]);
+    setDeactivateNote("");
+    setDeactivateError(null);
+  }
+
   async function handleMemberUpdate(
     email: string,
-    updates: { deactivated?: boolean; memberRole?: MemberRole }
-  ) {
+    updates: {
+      deactivated?: boolean;
+      memberRole?: MemberRole;
+      deactivationReasons?: string[];
+      deactivationNote?: string;
+    }
+  ): Promise<boolean> {
     setBusyId(email);
     setNotice(null);
     try {
       const res = await sendIdempotent<OverviewResponse>(
         "/api/admin/users",
         "PATCH",
-        { email, ...updates },
+        {
+          email,
+          ...updates,
+          adminName: admin.fullName,
+          adminEmail: admin.email,
+        },
         createIdempotencyKey()
       );
       if (!res.ok) {
@@ -572,15 +724,17 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
           type: "error",
           message: res.data.error ?? "Failed to update member account.",
         });
-        return;
+        return false;
       }
       applyOverviewData(res.data);
       setNotice({
         type: "success",
         message: res.data.message ?? "Member account updated.",
       });
+      return true;
     } catch {
       setNotice({ type: "error", message: "Network error updating member." });
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -596,7 +750,12 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       const res = await sendIdempotent<OverviewResponse>(
         "/api/admin/account-requests",
         "PATCH",
-        { requestId, status },
+        {
+          requestId,
+          status,
+          adminName: admin.fullName,
+          adminEmail: admin.email,
+        },
         createIdempotencyKey()
       );
       if (!res.ok) {
@@ -671,7 +830,11 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     };
 
     const attentionEquipment = equipment.filter(
-      (i) => i.availableUnits <= 2 || i.condition !== "Good"
+      (i) =>
+        i.condition !== "Good" ||
+        (i.category !== "Campus Facilities" &&
+          (i.availableUnits === 0 ||
+            (i.totalUnits >= 3 && i.availableUnits <= 2)))
     );
 
     return {
@@ -698,7 +861,15 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
   }, [equipment, requests, members]);
 
   const weeklyChartData = useMemo(() => {
-    const days: { key: string; label: string; count: number; approved: number }[] = [];
+    const days: {
+      key: string;
+      label: string;
+      dateLabel: string;
+      fullDateLabel: string;
+      count: number;
+      approved: number;
+      items: EquipmentRequestItem[];
+    }[] = [];
     const now = new Date();
     for (let offset = 6; offset >= 0; offset--) {
       const d = new Date(now);
@@ -708,14 +879,27 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
         "0"
       )}-${String(d.getDate()).padStart(2, "0")}`;
       const label = d.toLocaleDateString("en-US", { weekday: "short" });
+      const dateLabel = d.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+      });
+      const fullDateLabel = d.toLocaleDateString("en-US", {
+        weekday: "long",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
       const matching = requests.filter(
         (r) => r.startDate === iso || r.createdAt.slice(0, 10) === iso
       );
       days.push({
         key: iso,
         label,
+        dateLabel,
+        fullDateLabel,
         count: matching.length,
         approved: matching.filter((r) => r.status === "Approved").length,
+        items: matching,
       });
     }
     return days;
@@ -743,9 +927,10 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
 
   function getRequestPhotoUrl(req: EquipmentRequestItem): string {
     const matched = equipment.find((e) => e.id === req.equipmentId);
-    const parsedNumericId =
-      matched?.numericId ??
-      (Number(req.equipmentId.replace(/\D/g, "")) || undefined);
+    const parsedNumericId = parseEquipmentNumericId(
+      req.equipmentId,
+      matched?.numericId
+    );
     return getEquipmentPhotoUrl({
       numericId: parsedNumericId,
       name: req.equipmentName,
@@ -805,6 +990,15 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     });
   }, [equipment, invSearch, invScopeFilter, invCategoryFilter, invConditionFilter]);
 
+  const memberCourseOptions = useMemo(() => {
+    const courses = new Set<string>();
+    for (const m of members) {
+      const c = (m.course ?? "").trim();
+      if (c) courses.add(c);
+    }
+    return Array.from(courses).sort((a, b) => a.localeCompare(b));
+  }, [members]);
+
   const filteredMembers = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
     return members.filter((m) => {
@@ -813,6 +1007,12 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       if (
         memberRoleFilter !== "All" &&
         (m.memberRole ?? "Student") !== memberRoleFilter
+      ) {
+        return false;
+      }
+      if (
+        memberCourseFilter !== "All" &&
+        (m.course ?? "").trim() !== memberCourseFilter
       ) {
         return false;
       }
@@ -825,24 +1025,13 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
         (m.course ?? "").toLowerCase().includes(q)
       );
     });
-  }, [members, memberSearch, memberStatusFilter, memberRoleFilter]);
-
-  useEffect(() => {
-    if (view === "requests") {
-      setSeenRequestIds(new Set(requests.map((r) => r.id)));
-    } else if (view === "inventory") {
-      setSeenEquipmentIds(new Set(equipment.map((e) => e.id)));
-    } else if (view === "members") {
-      setSeenMemberIds(
-        new Set([
-          ...members.map((m) => m.email),
-          ...accountRequests.map((a) => a.id),
-        ])
-      );
-    } else if (view === "audit") {
-      setSeenAuditLogIds(new Set(auditLogs.map((l) => l.id)));
-    }
-  }, [view, requests, equipment, members, accountRequests, auditLogs]);
+  }, [
+    members,
+    memberSearch,
+    memberStatusFilter,
+    memberRoleFilter,
+    memberCourseFilter,
+  ]);
 
   const unseenRequestsCount = useMemo(
     () =>
@@ -876,7 +1065,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     },
     {
       id: "inventory",
-      label: "Equipment Inventory",
+      label: "Equipment & Facilities",
       badge: unseenInventoryCount > 0 ? unseenInventoryCount : undefined,
     },
     {
@@ -897,13 +1086,13 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       : view === "requests"
       ? "Borrow Requests"
       : view === "inventory"
-      ? "Equipment Inventory"
+      ? "Equipment & Facilities"
       : view === "members"
       ? "Members & Accounts"
       : "Audit Logs";
 
   return (
-    <div className="fixed inset-0 z-20 flex h-screen w-full overflow-hidden bg-[#f4f6fa] text-slate-900">
+    <div className="fixed inset-0 z-20 flex h-screen w-full overflow-hidden bg-white text-slate-900">
       {/* Mobile Sidebar Backdrop */}
       {mobileMenuOpen && (
         <div
@@ -960,7 +1149,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                   key={item.id}
                   type="button"
                   onClick={() => {
-                    setView(item.id);
+                    switchAdminView(item.id);
                     setMobileMenuOpen(false);
                   }}
                   className={`flex w-full cursor-pointer items-center justify-between rounded-xl px-3.5 py-2.5 text-sm transition ${
@@ -1000,19 +1189,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
       </aside>
 
       {/* Main Content */}
-      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0d111c]">
-        {/* Full-bleed Campus Backdrop matching User UI */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          <Image
-            src="/images/jdjs-campus.jpg"
-            alt="JDJS University Campus Entrance"
-            fill
-            sizes="100vw"
-            className="scale-105 object-cover object-center blur-[3px] brightness-75"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-[#0b101d]/55 via-[#0b101d]/45 to-[#0b101d]/75" />
-        </div>
-
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
         {/* White Translucent Top Bar matching User UI */}
         <header className="relative z-20 flex shrink-0 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md sm:px-7">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -1071,10 +1248,12 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
             {view === "inventory" && (
               <button
                 type="button"
-                onClick={openAddEquipmentModal}
+                onClick={() => openAddEquipmentModal()}
                 className="cursor-pointer rounded-xl bg-[#dca03a] px-3.5 py-1.5 text-xs font-bold text-[#141926] shadow-xs transition hover:bg-[#c78d28]"
               >
-                + Add Equipment
+                {invScopeFilter === "Facilities"
+                  ? "+ Add Facility"
+                  : "+ Add Equipment"}
               </button>
             )}
 
@@ -1124,7 +1303,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
         {/* Scrollable Workspace */}
         <main
           ref={mainRef}
-          className="relative z-10 flex-1 overflow-y-auto scroll-smooth p-4 sm:p-7"
+          className="relative z-10 flex-1 overflow-y-auto scroll-smooth bg-white p-4 sm:p-7"
         >
           {notice && (
             <div
@@ -1336,7 +1515,9 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                               <h3 className="text-sm font-bold text-slate-900">
                                 {graphMode === "weekly"
                                   ? "7-Day Borrow & Facility Activity"
-                                  : "Inventory Units by Category"}
+                                  : graphMode === "category"
+                                  ? "Inventory Units by Category"
+                                  : "Needs Repair & Maintenance by Category"}
                               </h3>
                             </div>
                             <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1 text-[11px] font-semibold">
@@ -1362,12 +1543,23 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                               >
                                 By Category
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => setGraphMode("repair")}
+                                className={`cursor-pointer rounded-lg px-2.5 py-1 transition ${
+                                  graphMode === "repair"
+                                    ? "bg-rose-600 text-white shadow-xs"
+                                    : "text-slate-600 hover:text-slate-900"
+                                }`}
+                              >
+                                Needs Repair ({stats.conditionCounts["Needs Repair"]})
+                              </button>
                             </div>
                           </div>
 
                           {graphMode === "weekly" ? (
                             <div className="mt-2">
-                              <div className="flex h-44 items-end justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-4 pt-6 pb-3">
+                              <div className="flex h-48 items-end justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3 pt-6 pb-3 sm:px-4">
                                 {weeklyChartData.map((bar) => {
                                   const heightPct =
                                     bar.count > 0
@@ -1378,18 +1570,29 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                           )
                                         )
                                       : 6;
+                                  const isSelected = selectedChartDate === bar.key;
                                   return (
-                                    <div
+                                    <button
                                       key={bar.key}
-                                      className="group relative flex h-full flex-1 flex-col items-center justify-end gap-1.5"
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedChartDate((prev) =>
+                                          prev === bar.key ? null : bar.key
+                                        )
+                                      }
+                                      title={`${bar.fullDateLabel}: ${bar.count} request(s)`}
+                                      className={`group relative flex h-full flex-1 cursor-pointer flex-col items-center justify-end gap-1 rounded-xl px-1 py-1 transition ${
+                                        isSelected
+                                          ? "bg-[#fef7e6] ring-2 ring-[#dca03a]"
+                                          : "hover:bg-white/80"
+                                      }`}
                                     >
-                                      <span className="text-[10px] font-bold text-slate-600">
+                                      <span className="text-[10px] font-bold text-slate-700">
                                         {bar.count}
                                       </span>
                                       <div className="flex h-28 w-full max-w-[34px] items-end justify-center rounded-t-lg bg-slate-200/60 p-0.5">
                                         <div
                                           style={{ height: `${heightPct}%` }}
-                                          title={`${bar.key}: ${bar.count} request(s), ${bar.approved} active`}
                                           className={`w-full rounded-md transition-all duration-300 ${
                                             bar.count > 0
                                               ? "bg-gradient-to-t from-[#111c2d] to-[#dca03a] group-hover:brightness-110"
@@ -1397,13 +1600,81 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                           }`}
                                         />
                                       </div>
-                                      <span className="text-[11px] font-medium text-slate-500">
+                                      <span className="text-[11px] font-semibold text-slate-700">
                                         {bar.label}
                                       </span>
-                                    </div>
+                                      <span className="text-[10px] font-medium text-slate-400">
+                                        {bar.dateLabel}
+                                      </span>
+                                    </button>
                                   );
                                 })}
                               </div>
+
+                              {(() => {
+                                const activeDay = selectedChartDate
+                                  ? weeklyChartData.find(
+                                      (d) => d.key === selectedChartDate
+                                    )
+                                  : null;
+                                if (!activeDay) return null;
+                                return (
+                                  <div className="mt-3 rounded-xl border border-[#dca03a]/40 bg-[#fef7e6]/45 p-3">
+                                    <div className="flex items-center justify-between gap-2 pb-2">
+                                      <p className="text-xs font-bold text-slate-900">
+                                        {activeDay.fullDateLabel} ({activeDay.count}{" "}
+                                        {activeDay.count === 1
+                                          ? "request"
+                                          : "requests"}
+                                        )
+                                      </p>
+                                      <button
+                                        type="button"
+                                        onClick={() => setSelectedChartDate(null)}
+                                        className="cursor-pointer text-[11px] font-semibold text-slate-500 hover:text-slate-900"
+                                      >
+                                        Close
+                                      </button>
+                                    </div>
+                                    {activeDay.items.length === 0 ? (
+                                      <p className="text-[11px] text-slate-500">
+                                        No borrow or facility requests on this date.
+                                      </p>
+                                    ) : (
+                                      <div className="space-y-1.5">
+                                        {activeDay.items.map((r) => (
+                                          <button
+                                            key={r.id}
+                                            type="button"
+                                            onClick={() => setSelectedRequest(r)}
+                                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-xs transition hover:border-[#dca03a]"
+                                          >
+                                            <div className="min-w-0">
+                                              <span className="font-mono font-bold text-[#b57917]">
+                                                {r.requestCode}
+                                              </span>{" "}
+                                              <span className="font-semibold text-slate-900">
+                                                {r.equipmentName}
+                                              </span>{" "}
+                                              <span className="text-[11px] text-slate-500">
+                                                &middot; {r.borrowerName}
+                                              </span>
+                                            </div>
+                                            <span
+                                              className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClass(
+                                                r.status
+                                              )}`}
+                                            >
+                                              {r.status}
+                                            </span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+
                               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                                 <span>
                                   Total requests logged:{" "}
@@ -1419,8 +1690,8 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                 </span>
                               </div>
                             </div>
-                          ) : (
-                            <div className="mt-2 space-y-2.5">
+                          ) : graphMode === "category" ? (
+                            <div className="mt-2 space-y-2">
                               {stats.categoryBreakdown.map((cat) => {
                                 const totalPct = Math.round(
                                   (cat.totalUnits / maxCategory) * 100
@@ -1433,7 +1704,17 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                       )
                                     : 0;
                                 return (
-                                  <div key={cat.category} className="space-y-1">
+                                  <button
+                                    key={cat.category}
+                                    type="button"
+                                    onClick={() => {
+                                      setInvScopeFilter("All");
+                                      setInvCategoryFilter(cat.category);
+                                      setInvConditionFilter("All");
+                                      setView("inventory");
+                                    }}
+                                    className="block w-full cursor-pointer space-y-1 rounded-lg px-2 py-1 text-left transition hover:bg-slate-50"
+                                  >
                                     <div className="flex items-center justify-between text-[11px]">
                                       <span className="font-semibold text-slate-700">
                                         {cat.category}
@@ -1454,7 +1735,72 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                         />
                                       </div>
                                     </div>
-                                  </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="mt-2 space-y-2">
+                              {EQUIPMENT_CATEGORIES.map((cat) => {
+                                const catItems = equipment.filter(
+                                  (i) => i.category === cat
+                                );
+                                const repairCount = catItems.filter(
+                                  (i) => i.condition === "Needs Repair"
+                                ).length;
+                                const maintCount = catItems.filter(
+                                  (i) => i.condition === "Under Maintenance"
+                                ).length;
+                                const flagged = repairCount + maintCount;
+                                const pct =
+                                  catItems.length > 0
+                                    ? Math.round((flagged / catItems.length) * 100)
+                                    : 0;
+                                return (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    onClick={() => {
+                                      setInvScopeFilter("All");
+                                      setInvCategoryFilter(cat);
+                                      setInvConditionFilter(
+                                        repairCount > 0
+                                          ? "Needs Repair"
+                                          : maintCount > 0
+                                          ? "Under Maintenance"
+                                          : "All"
+                                      );
+                                      setView("inventory");
+                                    }}
+                                    className="block w-full cursor-pointer space-y-1 rounded-lg px-2 py-1 text-left transition hover:bg-slate-50"
+                                  >
+                                    <div className="flex items-center justify-between text-[11px]">
+                                      <span className="font-semibold text-slate-700">
+                                        {cat}
+                                      </span>
+                                      <span className="text-slate-500">
+                                        <strong className="text-rose-600">
+                                          {repairCount} repair
+                                        </strong>{" "}
+                                        &middot;{" "}
+                                        <strong className="text-amber-700">
+                                          {maintCount} maint.
+                                        </strong>{" "}
+                                        ({catItems.length} total)
+                                      </span>
+                                    </div>
+                                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                                      <div
+                                        style={{
+                                          width: `${Math.max(
+                                            flagged > 0 ? 8 : 0,
+                                            pct
+                                          )}%`,
+                                        }}
+                                        className="h-full rounded-full bg-gradient-to-r from-rose-500 to-amber-500 transition-all duration-300"
+                                      />
+                                    </div>
+                                  </button>
                                 );
                               })}
                             </div>
@@ -1600,6 +1946,186 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                     );
                   })()}
 
+                  {/* Needs Repair & Maintenance Analytics */}
+                  {(() => {
+                    const totalEq = Math.max(1, equipment.length);
+                    const goodCount = stats.conditionCounts.Good;
+                    const maintCount = stats.conditionCounts["Under Maintenance"];
+                    const repairCount = stats.conditionCounts["Needs Repair"];
+                    const goodPct = Math.round((goodCount / totalEq) * 100);
+                    const maintPct = Math.round((maintCount / totalEq) * 100);
+                    const repairPct = Math.round((repairCount / totalEq) * 100);
+                    const flaggedItems = equipment.filter(
+                      (i) =>
+                        i.condition === "Needs Repair" ||
+                        i.condition === "Under Maintenance"
+                    );
+
+                    return (
+                      <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+                        <section className="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-2">
+                          <div>
+                            <p className="text-[11px] font-bold tracking-wider text-rose-600 uppercase">
+                              Condition Analytics
+                            </p>
+                            <h3 className="text-sm font-bold text-slate-900">
+                              Needs Repair &amp; Health Breakdown
+                            </h3>
+                            <p className="mt-1 text-xs text-slate-500">
+                              Real-time repair and maintenance status across{" "}
+                              {equipment.length} cataloged items.
+                            </p>
+                          </div>
+
+                          <div className="my-4 space-y-3">
+                            <div className="flex h-4 w-full overflow-hidden rounded-full bg-slate-100">
+                              {goodPct > 0 && (
+                                <div
+                                  style={{ width: `${goodPct}%` }}
+                                  title={`Good: ${goodCount} (${goodPct}%)`}
+                                  className="h-full bg-emerald-500"
+                                />
+                              )}
+                              {maintPct > 0 && (
+                                <div
+                                  style={{ width: `${maintPct}%` }}
+                                  title={`Under Maintenance: ${maintCount} (${maintPct}%)`}
+                                  className="h-full bg-amber-500"
+                                />
+                              )}
+                              {repairPct > 0 && (
+                                <div
+                                  style={{ width: `${repairPct}%` }}
+                                  title={`Needs Repair: ${repairCount} (${repairPct}%)`}
+                                  className="h-full bg-rose-500"
+                                />
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5">
+                                <p className="text-[10px] font-bold text-emerald-700 uppercase">
+                                  Good
+                                </p>
+                                <p className="mt-0.5 text-lg font-bold text-slate-900">
+                                  {goodCount}
+                                </p>
+                                <p className="text-[10px] text-emerald-700">
+                                  {goodPct}%
+                                </p>
+                              </div>
+                              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5">
+                                <p className="text-[10px] font-bold text-amber-800 uppercase">
+                                  Maint.
+                                </p>
+                                <p className="mt-0.5 text-lg font-bold text-slate-900">
+                                  {maintCount}
+                                </p>
+                                <p className="text-[10px] text-amber-800">
+                                  {maintPct}%
+                                </p>
+                              </div>
+                              <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-2.5">
+                                <p className="text-[10px] font-bold text-rose-700 uppercase">
+                                  Needs Repair
+                                </p>
+                                <p className="mt-0.5 text-lg font-bold text-rose-700">
+                                  {repairCount}
+                                </p>
+                                <p className="text-[10px] text-rose-700">
+                                  {repairPct}%
+                                </p>
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInvScopeFilter("All");
+                              setInvCategoryFilter("All");
+                              setInvConditionFilter("Needs Repair");
+                              setView("inventory");
+                            }}
+                            className="w-full cursor-pointer rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700 transition hover:bg-rose-100"
+                          >
+                            Filter Needs Repair in Inventory &rarr;
+                          </button>
+                        </section>
+
+                        <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-3">
+                          <div className="flex items-center justify-between pb-3">
+                            <div>
+                              <p className="text-[11px] font-bold tracking-wider text-rose-600 uppercase">
+                                Repair Queue
+                              </p>
+                              <h3 className="text-sm font-bold text-slate-900">
+                                Items Needing Repair or Maintenance (
+                                {flaggedItems.length})
+                              </h3>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInvScopeFilter("All");
+                                setInvCategoryFilter("All");
+                                setInvConditionFilter("Needs Repair");
+                                setView("inventory");
+                              }}
+                              className="cursor-pointer text-xs font-semibold text-[#b57917] hover:underline"
+                            >
+                              Manage Inventory
+                            </button>
+                          </div>
+
+                          {flaggedItems.length === 0 ? (
+                            <div className="mt-2 rounded-xl border border-emerald-200 bg-emerald-50/60 p-6 text-center text-xs font-medium text-emerald-800">
+                              All equipment and facilities are in Good condition!
+                            </div>
+                          ) : (
+                            <div className="mt-2 space-y-2.5">
+                              {flaggedItems.slice(0, 5).map((item) => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  onClick={() => setSelectedEquipment(item)}
+                                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-left transition hover:border-[#dca03a] hover:bg-[#fef7e6]/40"
+                                >
+                                  <div className="flex min-w-0 items-center gap-3">
+                                    <img
+                                      src={getEquipmentPhotoUrl(item)}
+                                      alt={item.name}
+                                      className="h-10 w-10 shrink-0 rounded-lg border border-slate-200 object-cover"
+                                    />
+                                    <div className="min-w-0">
+                                      <p className="truncate text-xs font-bold text-slate-900">
+                                        {item.name}{" "}
+                                        <span className="font-mono text-[11px] font-semibold text-[#b57917]">
+                                          ({item.serialCode})
+                                        </span>
+                                      </p>
+                                      <p className="truncate text-[11px] text-slate-500">
+                                        {item.category} &middot;{" "}
+                                        {item.storageLocation}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${conditionBadgeClass(
+                                      item.condition
+                                    )}`}
+                                  >
+                                    {item.condition}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+                      </div>
+                    );
+                  })()}
+
                   {/* Pending Queue + Lab Breakdown */}
                   <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
                     <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-3">
@@ -1722,9 +2248,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                 <button
                                   type="button"
                                   disabled={busyId === req.id}
-                                  onClick={() =>
-                                    handleUpdateRequestStatus(req.id, "Declined")
-                                  }
+                                  onClick={() => openDeclineRequestModal(req)}
                                   className="cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
                                 >
                                   Decline
@@ -1847,7 +2371,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                 }
                                 className="shrink-0 cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-[11px] font-semibold text-sky-700 transition hover:bg-sky-100 disabled:opacity-50"
                               >
-                                Mark Returned
+                                Mark as Returned
                               </button>
                             </div>
                           ))}
@@ -2050,20 +2574,39 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    setPreviewDrawMode(false);
                                     setPreviewModal({
                                       title: `Request Letter · ${req.requestCode}`,
                                       subtitle: `${req.borrowerName} — ${req.equipmentName}`,
-                                      url: req.letterFileUrl!,
-                                      isImage:
-                                        req.letterFileUrl!.startsWith(
-                                          "data:image/"
-                                        ),
-                                      fileName: req.letterFileName,
+                                      url:
+                                        req.signedLetterFileUrl ||
+                                        req.letterFileUrl!,
+                                      isImage: (
+                                        req.signedLetterFileUrl ||
+                                        req.letterFileUrl!
+                                      ).startsWith("data:image/"),
+                                      fileName:
+                                        req.signedLetterFileName ||
+                                        req.letterFileName,
+                                      requestId: req.id,
                                     });
                                   }}
-                                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-[#b57917] transition hover:bg-amber-100"
+                                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                                    req.signedLetterFileUrl ||
+                                    req.adminSignatureUrl
+                                      ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                      : "border-amber-200 bg-amber-50 text-[#b57917] hover:bg-amber-100"
+                                  }`}
                                 >
-                                  View Attached Letter ({req.letterFileName})
+                                  <span>
+                                    View Attached Letter ({req.letterFileName})
+                                  </span>
+                                  {(req.signedLetterFileUrl ||
+                                    req.adminSignatureUrl) && (
+                                    <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                                      Signed
+                                    </span>
+                                  )}
                                 </button>
                               </div>
                             )}
@@ -2087,9 +2630,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                 <button
                                   type="button"
                                   disabled={busyId === req.id}
-                                  onClick={() =>
-                                    handleUpdateRequestStatus(req.id, "Declined")
-                                  }
+                                  onClick={() => openDeclineRequestModal(req)}
                                   className="cursor-pointer rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
                                 >
                                   Decline
@@ -2105,7 +2646,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                                 }
                                 className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:opacity-50"
                               >
-                                Mark Returned
+                                Mark as Returned
                               </button>
                             )}
                           </div>
@@ -2124,7 +2665,11 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                       type="search"
                       value={invSearch}
                       onChange={(e) => setInvSearch(e.target.value)}
-                      placeholder="Search name, brand, serial code, or rack..."
+                      placeholder={
+                        invScopeFilter === "Facilities"
+                          ? "Search facility name, capacity, code, or building..."
+                          : "Search name, brand, serial code, or rack..."
+                      }
                       className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-[#dca03a] focus:bg-white lg:max-w-xs"
                     />
                     <div className="flex flex-wrap items-center gap-2">
@@ -2136,6 +2681,11 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                             onClick={() => {
                               setInvScopeFilter(scope);
                               if (scope === "Facilities") {
+                                setInvCategoryFilter("All");
+                              } else if (
+                                scope === "Equipment" &&
+                                invCategoryFilter === "Campus Facilities"
+                              ) {
                                 setInvCategoryFilter("All");
                               }
                             }}
@@ -2149,19 +2699,34 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                           </button>
                         )
                       )}
-                      <select
-                        value={invCategoryFilter}
-                        onChange={(e) => setInvCategoryFilter(e.target.value)}
-                        aria-label="Filter by category"
-                        className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 outline-none"
-                      >
-                        <option value="All">All Categories</option>
-                        {EQUIPMENT_CATEGORIES.map((cat) => (
-                          <option key={cat} value={cat}>
-                            {cat}
-                          </option>
-                        ))}
-                      </select>
+                      {invScopeFilter !== "Facilities" && (
+                        <select
+                          value={invCategoryFilter}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setInvCategoryFilter(val);
+                            if (
+                              val === "Campus Facilities" &&
+                              invScopeFilter === "Equipment"
+                            ) {
+                              setInvScopeFilter("All");
+                            }
+                          }}
+                          aria-label="Filter by category"
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 outline-none"
+                        >
+                          <option value="All">All Categories</option>
+                          {EQUIPMENT_CATEGORIES.filter(
+                            (cat) =>
+                              invScopeFilter !== "Equipment" ||
+                              cat !== "Campus Facilities"
+                          ).map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <select
                         value={invConditionFilter}
                         onChange={(e) =>
@@ -2185,7 +2750,13 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                       <thead>
                         <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
                           <th className="px-4 py-3">Code</th>
-                          <th className="px-4 py-3">Equipment</th>
+                          <th className="px-4 py-3">
+                            {invScopeFilter === "Facilities"
+                              ? "Facility / Venue"
+                              : invScopeFilter === "Equipment"
+                              ? "Equipment"
+                              : "Equipment / Facility"}
+                          </th>
                           <th className="px-4 py-3">Category &amp; Location</th>
                           <th className="px-4 py-3">Condition</th>
                           <th className="px-4 py-3">Units</th>
@@ -2282,7 +2853,11 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                               colSpan={6}
                               className="px-4 py-10 text-center text-slate-500"
                             >
-                              No equipment items match your filters.
+                              {invScopeFilter === "Facilities"
+                                ? "No campus facilities match your filters."
+                                : invScopeFilter === "Equipment"
+                                ? "No equipment items match your filters."
+                                : "No equipment or facility items match your filters."}
                             </td>
                           </tr>
                         )}
@@ -2394,7 +2969,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                           }`}
                         >
                           <p className="text-[11px] font-semibold text-slate-500 uppercase">
-                            {role}s
+                            {role === "Student" ? "Students" : role}
                           </p>
                           <p className="mt-1 text-2xl font-bold text-slate-900">
                             {stats.roleCounts[role]}
@@ -2404,31 +2979,89 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                     </div>
                   </section>
 
-                  {/* Search & Status Filter right below Account Directory Overview */}
-                  <div className="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between">
-                    <input
-                      type="search"
-                      value={memberSearch}
-                      onChange={(e) => setMemberSearch(e.target.value)}
-                      placeholder="Search member name, email, or ID..."
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-[#dca03a] focus:bg-white sm:max-w-xs"
-                    />
-                    <div className="flex items-center gap-2">
-                      {(["All", "Active", "Deactivated"] as const).map((st) => (
+                  {/* Search, Course Category & Status Filter right below Account Directory Overview */}
+                  <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex flex-1 flex-wrap items-center gap-2.5">
+                        <input
+                          type="search"
+                          value={memberSearch}
+                          onChange={(e) => setMemberSearch(e.target.value)}
+                          placeholder="Search member name, email, or ID..."
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-[#dca03a] focus:bg-white sm:max-w-xs"
+                        />
+                        <select
+                          value={memberCourseFilter}
+                          onChange={(e) => {
+                            setMemberCourseFilter(e.target.value);
+                            scrollToMembersList();
+                          }}
+                          aria-label="Filter by course or program"
+                          className="cursor-pointer rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 outline-none focus:border-[#dca03a] focus:bg-white"
+                        >
+                          <option value="All">All Courses / Departments</option>
+                          {memberCourseOptions.map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {(["All", "Active", "Deactivated"] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setMemberStatusFilter(st)}
+                            className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                              memberStatusFilter === st
+                                ? "bg-[#dca03a] text-[#141926]"
+                                : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                            }`}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {memberCourseOptions.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
+                        <span className="mr-1 text-[11px] font-semibold text-slate-400 uppercase">
+                          Courses:
+                        </span>
                         <button
-                          key={st}
                           type="button"
-                          onClick={() => setMemberStatusFilter(st)}
-                          className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                            memberStatusFilter === st
-                              ? "bg-[#dca03a] text-[#141926]"
-                              : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                          onClick={() => setMemberCourseFilter("All")}
+                          className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                            memberCourseFilter === "All"
+                              ? "bg-[#111c2d] text-[#dca03a]"
+                              : "border border-slate-200 bg-slate-50 text-slate-600 hover:border-[#dca03a]"
                           }`}
                         >
-                          {st}
+                          All ({members.length})
                         </button>
-                      ))}
-                    </div>
+                        {memberCourseOptions.map((c) => {
+                          const count = members.filter(
+                            (m) => (m.course ?? "").trim() === c
+                          ).length;
+                          return (
+                            <button
+                              key={c}
+                              type="button"
+                              onClick={() => setMemberCourseFilter(c)}
+                              className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                                memberCourseFilter === c
+                                  ? "bg-[#dca03a] text-[#141926]"
+                                  : "border border-slate-200 bg-slate-50 text-slate-600 hover:border-[#dca03a]"
+                              }`}
+                            >
+                              {c} ({count})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   {/* Two-column layout: Members List (left) + Deactivation & Deletion Requests (right side) */}
@@ -2452,7 +3085,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                               setSelectedMember(m);
                             }
                           }}
-                          className="cursor-pointer space-y-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs transition hover:border-[#dca03a] hover:shadow-md"
+                          className="cursor-pointer space-y-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:border-[#dca03a] hover:shadow-md"
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 items-start gap-3">
@@ -2539,11 +3172,15 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                             <button
                               type="button"
                               disabled={busyId === m.email}
-                              onClick={() =>
-                                handleMemberUpdate(m.email, {
-                                  deactivated: !m.deactivated,
-                                })
-                              }
+                              onClick={() => {
+                                if (m.deactivated) {
+                                  void handleMemberUpdate(m.email, {
+                                    deactivated: false,
+                                  });
+                                } else {
+                                  openDeactivateMemberModal(m);
+                                }
+                              }}
                               className={`cursor-pointer rounded-xl border px-3.5 py-2 text-xs font-semibold transition disabled:opacity-50 ${
                                 m.deactivated
                                   ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -2816,214 +3453,248 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
         </main>
       </div>
 
-      {/* Add / Edit Equipment Modal */}
-      {eqModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h2 className="text-base font-bold text-slate-900">
-                {editingItem ? "Edit Equipment Item" : "Add New Equipment"}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setEqDiscardConfirmOpen(true)}
-                className="cursor-pointer text-xs font-semibold text-slate-500 hover:text-slate-900"
-              >
-                Close
-              </button>
-            </div>
-
-            {eqFormError && (
-              <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                {eqFormError}
-              </div>
-            )}
-
-            <form onSubmit={handleSaveEquipment} className="mt-4 space-y-3.5">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">
-                  Equipment Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={eqName}
-                  onChange={(e) => setEqName(e.target.value)}
-                  placeholder="e.g. Digital Storage Oscilloscope"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
-                />
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">
-                    Brand / Model *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={eqBrandModel}
-                    onChange={(e) => setEqBrandModel(e.target.value)}
-                    placeholder="e.g. Rigol DS1104Z"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
-                  />
+      {/* Add / Edit Equipment or Facility Modal */}
+      {eqModalOpen &&
+        (() => {
+          const isFacilityModal = eqCategory === "Campus Facilities";
+          return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+              <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                  <h2 className="text-base font-bold text-slate-900">
+                    {editingItem
+                      ? isFacilityModal
+                        ? "Edit Campus Facility"
+                        : "Edit Equipment Item"
+                      : isFacilityModal
+                      ? "Add New Campus Facility"
+                      : "Add New Equipment"}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setEqDiscardConfirmOpen(true)}
+                    className="cursor-pointer text-xs font-semibold text-slate-500 hover:text-slate-900"
+                  >
+                    Close
+                  </button>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">
-                    Serial Code *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={eqSerialCode}
-                    onChange={(e) => setEqSerialCode(e.target.value)}
-                    placeholder="e.g. EL-115"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 uppercase outline-none focus:border-[#dca03a] focus:bg-white"
-                  />
-                </div>
-              </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <CustomDropdown
-                  label="Category *"
-                  value={eqCategory}
-                  onChange={setEqCategory}
-                  options={CATEGORY_OPTIONS}
-                  placeholder="Category"
-                  theme="light"
-                />
-                <CustomDropdown
-                  label="Condition *"
-                  value={eqCondition}
-                  onChange={(v) => setEqCondition(v as EquipmentCondition)}
-                  options={CONDITION_OPTIONS}
-                  placeholder="Condition"
-                  theme="light"
-                />
-              </div>
+                {eqFormError && (
+                  <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                    {eqFormError}
+                  </div>
+                )}
 
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">
-                  Storage Location *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={eqLocation}
-                  onChange={(e) => setEqLocation(e.target.value)}
-                  placeholder="e.g. Electronic Lab · Bench Rack E1"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
-                />
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">
-                    Total Units *
-                  </label>
-                  <input
-                    type="number"
-                    required
-                    min={1}
-                    value={eqTotalUnits}
-                    onChange={(e) => setEqTotalUnits(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">
-                    Available Units *
-                  </label>
-                  <input
-                    type="number"
-                    required
-                    min={0}
-                    value={eqAvailableUnits}
-                    onChange={(e) => setEqAvailableUnits(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
-                  />
-                </div>
-              </div>
-
-              {/* Equipment Picture Option */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-                <label className="mb-2 block text-xs font-medium text-slate-700">
-                  Equipment Picture (Optional)
-                </label>
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                  {eqImageUrl || editingItem ? (
-                    <img
-                      src={
-                        eqImageUrl ||
-                        (editingItem ? getEquipmentPhotoUrl(editingItem) : "")
-                      }
-                      alt="Equipment preview"
-                      className="h-16 w-16 shrink-0 rounded-xl border border-slate-200 bg-white object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-[10px] font-semibold text-slate-400 uppercase">
-                      Preview
-                    </div>
-                  )}
-
-                  <div className="flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label className="cursor-pointer rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100">
-                        Upload Photo
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="sr-only"
-                          onChange={(e) =>
-                            handleEquipmentImageUpload(e.target.files?.[0])
-                          }
-                        />
-                      </label>
-                      {eqImageUrl && (
-                        <button
-                          type="button"
-                          onClick={() => setEqImageUrl("")}
-                          className="cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                        >
-                          Remove Photo
-                        </button>
-                      )}
-                    </div>
+                <form onSubmit={handleSaveEquipment} className="mt-4 space-y-3.5">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-600">
+                      {isFacilityModal
+                        ? "Facility / Venue Name *"
+                        : "Equipment Name *"}
+                    </label>
                     <input
                       type="text"
-                      value={eqImageUrl}
-                      onChange={(e) => setEqImageUrl(e.target.value)}
-                      placeholder="Or paste image URL / path (e.g. /images/equipment/item-1.jpg)"
-                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-900 placeholder-slate-400 outline-none focus:border-[#dca03a]"
+                      required
+                      value={eqName}
+                      onChange={(e) => setEqName(e.target.value)}
+                      placeholder={
+                        isFacilityModal
+                          ? "e.g. University Amphitheater"
+                          : "e.g. Digital Storage Oscilloscope"
+                      }
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
                     />
                   </div>
-                </div>
-              </div>
 
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setEqDiscardConfirmOpen(true)}
-                  className="cursor-pointer rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={busyId !== null}
-                  className="cursor-pointer rounded-xl bg-[#dca03a] px-4 py-2 text-xs font-bold text-[#141926] hover:bg-[#c78d28] disabled:opacity-50"
-                >
-                  {busyId
-                    ? "Saving..."
-                    : editingItem
-                    ? "Save Changes"
-                    : "Add Equipment"}
-                </button>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">
+                        {isFacilityModal
+                          ? "Venue Details / Capacity *"
+                          : "Brand / Model *"}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={eqBrandModel}
+                        onChange={(e) => setEqBrandModel(e.target.value)}
+                        placeholder={
+                          isFacilityModal
+                            ? "e.g. Multipurpose Hall (150 Seats)"
+                            : "e.g. Rigol DS1104Z"
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">
+                        {isFacilityModal ? "Facility Code *" : "Serial Code *"}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={eqSerialCode}
+                        onChange={(e) => setEqSerialCode(e.target.value)}
+                        placeholder={
+                          isFacilityModal ? "e.g. CF-807" : "e.g. EL-115"
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 uppercase outline-none focus:border-[#dca03a] focus:bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <CustomDropdown
+                      label="Category *"
+                      value={eqCategory}
+                      onChange={setEqCategory}
+                      options={CATEGORY_OPTIONS}
+                      placeholder="Category"
+                      theme="light"
+                    />
+                    <CustomDropdown
+                      label="Condition *"
+                      value={eqCondition}
+                      onChange={(v) => setEqCondition(v as EquipmentCondition)}
+                      options={CONDITION_OPTIONS}
+                      placeholder="Condition"
+                      theme="light"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-600">
+                      {isFacilityModal
+                        ? "Campus Building / Location *"
+                        : "Storage Location *"}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={eqLocation}
+                      onChange={(e) => setEqLocation(e.target.value)}
+                      placeholder={
+                        isFacilityModal
+                          ? "e.g. Student Center · 2nd Floor"
+                          : "e.g. Science Lab · Optics Cabinet S1"
+                      }
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
+                    />
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">
+                        Total Units *
+                      </label>
+                      <input
+                        type="number"
+                        required
+                        min={1}
+                        value={eqTotalUnits}
+                        onChange={(e) => setEqTotalUnits(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">
+                        Available Units *
+                      </label>
+                      <input
+                        type="number"
+                        required
+                        min={0}
+                        value={eqAvailableUnits}
+                        onChange={(e) => setEqAvailableUnits(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Equipment / Facility Picture Option */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                    <label className="mb-2 block text-xs font-medium text-slate-700">
+                      {isFacilityModal
+                        ? "Facility Picture (Optional)"
+                        : "Equipment Picture (Optional)"}
+                    </label>
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                      {eqImageUrl || editingItem ? (
+                        <img
+                          src={
+                            eqImageUrl ||
+                            (editingItem ? getEquipmentPhotoUrl(editingItem) : "")
+                          }
+                          alt="Preview"
+                          className="h-16 w-16 shrink-0 rounded-xl border border-slate-200 bg-white object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-[10px] font-semibold text-slate-400 uppercase">
+                          Preview
+                        </div>
+                      )}
+
+                      <div className="flex-1 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="cursor-pointer rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100">
+                            Upload Photo
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="sr-only"
+                              onChange={(e) =>
+                                handleEquipmentImageUpload(e.target.files?.[0])
+                              }
+                            />
+                          </label>
+                          {eqImageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setEqImageUrl("")}
+                              className="cursor-pointer rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                            >
+                              Remove Photo
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          value={eqImageUrl}
+                          onChange={(e) => setEqImageUrl(e.target.value)}
+                          placeholder="Or paste image URL / path (e.g. /images/equipment/item-1.jpg)"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-900 placeholder-slate-400 outline-none focus:border-[#dca03a]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setEqDiscardConfirmOpen(true)}
+                      className="cursor-pointer rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busyId !== null}
+                      className="cursor-pointer rounded-xl bg-[#dca03a] px-4 py-2 text-xs font-bold text-[#141926] hover:bg-[#c78d28] disabled:opacity-50"
+                    >
+                      {busyId
+                        ? "Saving..."
+                        : editingItem
+                        ? "Save Changes"
+                        : isFacilityModal
+                        ? "Add Facility"
+                        : "Add Equipment"}
+                    </button>
+                  </div>
+                </form>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
+            </div>
+          );
+        })()}
 
       {/* Document / ID Preview Modal */}
       {previewModal &&
@@ -3031,10 +3702,24 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
           const linkedReq = previewModal.requestId
             ? requests.find((r) => r.id === previewModal.requestId) ?? null
             : null;
-          const activeUrl =
-            linkedReq?.signedLetterFileUrl || previewModal.url;
-          const activeIsImage = activeUrl.startsWith("data:image/");
-          const activeSigOverlay = linkedReq?.adminSignatureUrl;
+          const isOriginalPdf = Boolean(
+            linkedReq?.letterFileUrl?.startsWith("data:application/pdf") ||
+              linkedReq?.letterFileName?.toLowerCase().endsWith(".pdf") ||
+              previewModal.url.startsWith("data:application/pdf")
+          );
+          const signedIsPdf = Boolean(
+            linkedReq?.signedLetterFileUrl?.startsWith("data:application/pdf")
+          );
+          const activeUrl = isOriginalPdf
+            ? signedIsPdf
+              ? linkedReq!.signedLetterFileUrl!
+              : linkedReq?.letterFileUrl || previewModal.url
+            : linkedReq?.signedLetterFileUrl || previewModal.url;
+          const activeIsImage = !isOriginalPdf && activeUrl.startsWith("data:image/");
+          const activeSigOverlay = signedIsPdf
+            ? undefined
+            : linkedReq?.adminSignatureUrl ||
+              (isOriginalPdf ? linkedReq?.signedLetterFileUrl : undefined);
 
           return (
             <div
@@ -3132,11 +3817,25 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                       />
                     </div>
                   ) : activeIsImage ? (
-                    <img
-                      src={activeUrl}
-                      alt={previewModal.title}
-                      className="max-h-[60vh] w-auto rounded-lg object-contain"
-                    />
+                    <div className="relative mx-auto w-fit">
+                      <img
+                        src={activeUrl}
+                        alt={previewModal.title}
+                        className="max-h-[60vh] w-auto rounded-lg object-contain"
+                      />
+                      {activeSigOverlay && (
+                        <div className="pointer-events-none absolute right-3 bottom-3 flex flex-col items-end rounded-xl border border-emerald-200 bg-white/95 px-3 py-2 shadow-md">
+                          <span className="text-[10px] font-bold tracking-wider text-emerald-700 uppercase">
+                            ✓ Approved Signature
+                          </span>
+                          <img
+                            src={activeSigOverlay}
+                            alt="Admin signature"
+                            className="mt-1 max-h-14 max-w-40 object-contain"
+                          />
+                        </div>
+                      )}
+                    </div>
                   ) : activeUrl.startsWith("data:application/pdf") ? (
                     <div className="w-full space-y-3">
                       <div className="relative h-[55vh] w-full overflow-hidden rounded-lg border border-slate-200 bg-white">
@@ -3146,11 +3845,16 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                           className="h-full w-full"
                         />
                         {activeSigOverlay && (
-                          <img
-                            src={activeSigOverlay}
-                            alt="Admin signature overlay"
-                            className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                          />
+                          <div className="pointer-events-none absolute right-4 bottom-4 flex flex-col items-end rounded-xl border border-emerald-200 bg-white/95 px-3 py-2 shadow-md">
+                            <span className="text-[10px] font-bold tracking-wider text-emerald-700 uppercase">
+                              ✓ Approved Signature
+                            </span>
+                            <img
+                              src={activeSigOverlay}
+                              alt="Admin signature"
+                              className="mt-1 max-h-14 max-w-40 object-contain"
+                            />
+                          </div>
                         )}
                       </div>
                       <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -3168,11 +3872,20 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                             type="button"
                             disabled={busyId === linkedReq.id}
                             onClick={async () => {
-                              await handleUpdateRequestStatus(
-                                linkedReq.id,
-                                "Approved"
-                              );
-                              setPreviewModal(null);
+                              if (
+                                linkedReq.signedLetterFileUrl ||
+                                linkedReq.adminSignatureUrl
+                              ) {
+                                await handleUpdateRequestStatus(
+                                  linkedReq.id,
+                                  "Approved"
+                                );
+                                setPreviewModal(null);
+                              } else {
+                                const reqId = linkedReq.id;
+                                setPreviewModal(null);
+                                openSignatureModal(reqId);
+                              }
                             }}
                             className="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:opacity-50"
                           >
@@ -3211,11 +3924,20 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                         type="button"
                         disabled={busyId === linkedReq.id}
                         onClick={async () => {
-                          await handleUpdateRequestStatus(
-                            linkedReq.id,
-                            "Approved"
-                          );
-                          setPreviewModal(null);
+                          if (
+                            linkedReq.signedLetterFileUrl ||
+                            linkedReq.adminSignatureUrl
+                          ) {
+                            await handleUpdateRequestStatus(
+                              linkedReq.id,
+                              "Approved"
+                            );
+                            setPreviewModal(null);
+                          } else {
+                            const reqId = linkedReq.id;
+                            setPreviewModal(null);
+                            openSignatureModal(reqId);
+                          }
                         }}
                         className="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:opacity-50"
                       >
@@ -3276,7 +3998,18 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                     <img
                       src={signatureModal.request.letterFileUrl}
                       alt="Request letter"
-                      className="max-h-[40vh] w-auto rounded-lg object-contain"
+                      className="mx-auto max-h-[40vh] w-auto rounded-lg object-contain"
+                    />
+                  ) : signatureModal.request.letterFileUrl.startsWith(
+                      "data:application/pdf"
+                    ) ? (
+                    <iframe
+                      src={signatureModal.request.letterFileUrl}
+                      title={
+                        signatureModal.request.letterFileName ||
+                        "Request letter PDF"
+                      }
+                      className="h-[38vh] w-full rounded-lg border border-slate-200 bg-white"
                     />
                   ) : (
                     <a
@@ -3298,7 +4031,9 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                 <SignaturePad
                   width={500}
                   height={150}
-                  onComplete={(dataUrl) => setSignatureDataUrl(dataUrl)}
+                  onComplete={(dataUrl) =>
+                    setSignatureDataUrl(dataUrl ? dataUrl : null)
+                  }
                 />
               </div>
 
@@ -3311,7 +4046,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                   <img
                     src={signatureDataUrl}
                     alt="Signature preview"
-                    className="h-16 w-auto"
+                    className="h-16 w-auto rounded bg-white p-1 object-contain"
                   />
                 </div>
               )}
@@ -3546,6 +4281,17 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                     <p className="text-xs text-slate-500">
                       No letter or file was attached to this request.
                     </p>
+                  ) : selectedRequest.signedLetterFileUrl?.startsWith(
+                      "data:application/pdf"
+                    ) ? (
+                    <iframe
+                      src={selectedRequest.signedLetterFileUrl}
+                      title={
+                        selectedRequest.signedLetterFileName ||
+                        "Signed request letter"
+                      }
+                      className="h-[45vh] w-full rounded-lg border border-emerald-200 bg-white"
+                    />
                   ) : selectedRequest.signedLetterFileUrl ? (
                     <img
                       src={selectedRequest.signedLetterFileUrl}
@@ -3556,11 +4302,25 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                       className="mx-auto max-h-[45vh] w-auto rounded-lg border border-emerald-200 bg-white object-contain"
                     />
                   ) : isImageLetter ? (
-                    <img
-                      src={letterUrl}
-                      alt={selectedRequest.letterFileName || "Request letter"}
-                      className="mx-auto max-h-[45vh] w-auto rounded-lg border border-slate-200 bg-white object-contain"
-                    />
+                    <div className="relative mx-auto w-fit">
+                      <img
+                        src={letterUrl}
+                        alt={selectedRequest.letterFileName || "Request letter"}
+                        className="mx-auto max-h-[45vh] w-auto rounded-lg border border-slate-200 bg-white object-contain"
+                      />
+                      {selectedRequest.adminSignatureUrl && (
+                        <div className="pointer-events-none absolute right-3 bottom-3 flex flex-col items-end rounded-xl border border-emerald-200 bg-white/95 px-3 py-2 shadow-md">
+                          <span className="text-[10px] font-bold tracking-wider text-emerald-700 uppercase">
+                            ✓ Approved Signature
+                          </span>
+                          <img
+                            src={selectedRequest.adminSignatureUrl}
+                            alt="Admin signature"
+                            className="mt-1 max-h-14 max-w-40 object-contain"
+                          />
+                        </div>
+                      )}
+                    </div>
                   ) : isPdfLetter ? (
                     <div className="relative h-[45vh] w-full overflow-hidden rounded-lg border border-slate-200 bg-white">
                       <iframe
@@ -3569,11 +4329,16 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                         className="h-full w-full"
                       />
                       {selectedRequest.adminSignatureUrl && (
-                        <img
-                          src={selectedRequest.adminSignatureUrl}
-                          alt="Admin signature overlay"
-                          className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                        />
+                        <div className="pointer-events-none absolute right-4 bottom-4 flex flex-col items-end rounded-xl border border-emerald-200 bg-white/95 px-3 py-2 shadow-md">
+                          <span className="text-[10px] font-bold tracking-wider text-emerald-700 uppercase">
+                            ✓ Approved Signature
+                          </span>
+                          <img
+                            src={selectedRequest.adminSignatureUrl}
+                            alt="Admin signature"
+                            className="mt-1 max-h-14 max-w-40 object-contain"
+                          />
+                        </div>
                       )}
                     </div>
                   ) : (
@@ -3594,20 +4359,40 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                         disabled={busyId === selectedRequest.id}
                         onClick={async () => {
                           let signedDoc:
-                            | { fileName: string; dataUrl: string }
+                            | {
+                                fileName?: string;
+                                dataUrl?: string;
+                                signatureOverlayUrl?: string;
+                              }
                             | undefined;
                           if (hasDraftDrawing && draftSignedExportRef.current) {
                             const dataUrl = draftSignedExportRef.current();
                             if (dataUrl) {
-                              const baseName = (
-                                selectedRequest.letterFileName ||
-                                "request-letter.png"
-                              ).replace(/\.[^.]+$/, "");
-                              signedDoc = {
-                                fileName: `signed-${baseName}.png`,
-                                dataUrl,
-                              };
+                              if (isPdfLetter) {
+                                signedDoc = { signatureOverlayUrl: dataUrl };
+                              } else {
+                                const baseName = (
+                                  selectedRequest.letterFileName ||
+                                  "request-letter.png"
+                                ).replace(/\.[^.]+$/, "");
+                                signedDoc = {
+                                  fileName: `signed-${baseName}.png`,
+                                  dataUrl,
+                                };
+                              }
                             }
+                          }
+                          if (
+                            !signedDoc &&
+                            !selectedRequest.signedLetterFileUrl &&
+                            !selectedRequest.adminSignatureUrl
+                          ) {
+                            const reqId = selectedRequest.id;
+                            setIsDrawingLetter(false);
+                            setHasDraftDrawing(false);
+                            setSelectedRequest(null);
+                            openSignatureModal(reqId);
+                            return;
                           }
                           await handleUpdateRequestStatus(
                             selectedRequest.id,
@@ -3627,12 +4412,10 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                       <button
                         type="button"
                         disabled={busyId === selectedRequest.id}
-                        onClick={async () => {
-                          await handleUpdateRequestStatus(
-                            selectedRequest.id,
-                            "Declined"
-                          );
+                        onClick={() => {
+                          const target = selectedRequest;
                           setSelectedRequest(null);
+                          openDeclineRequestModal(target);
                         }}
                         className="cursor-pointer rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                       >
@@ -3653,7 +4436,7 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                       }}
                       className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50"
                     >
-                      Mark Returned
+                      Mark as Returned
                     </button>
                   )}
                   <button
@@ -3832,10 +4615,16 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                     type="button"
                     disabled={busyId === selectedMember.email}
                     onClick={async () => {
-                      await handleMemberUpdate(selectedMember.email, {
-                        deactivated: !selectedMember.deactivated,
-                      });
-                      setSelectedMember(null);
+                      if (selectedMember.deactivated) {
+                        await handleMemberUpdate(selectedMember.email, {
+                          deactivated: false,
+                        });
+                        setSelectedMember(null);
+                      } else {
+                        const target = selectedMember;
+                        setSelectedMember(null);
+                        openDeactivateMemberModal(target);
+                      }
                     }}
                     className={`cursor-pointer rounded-xl border px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
                       selectedMember.deactivated
@@ -4020,14 +4809,20 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-base font-bold text-slate-900">
-              Remove Equipment?
+              {eqDeleteConfirmItem.category === "Campus Facilities"
+                ? "Remove Facility?"
+                : "Remove Equipment?"}
             </h3>
             <p className="mt-1.5 text-xs text-slate-600">
               Are you sure you want to remove{" "}
               <span className="font-semibold text-slate-900">
                 {eqDeleteConfirmItem.name}
               </span>{" "}
-              ({eqDeleteConfirmItem.serialCode}) from the inventory?
+              ({eqDeleteConfirmItem.serialCode}) from{" "}
+              {eqDeleteConfirmItem.category === "Campus Facilities"
+                ? "campus facilities"
+                : "the inventory"}
+              ?
             </p>
             <div className="mt-5 flex justify-end gap-2.5">
               <button
@@ -4215,6 +5010,236 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
                 className="cursor-pointer rounded-xl bg-[#111c2d] px-4 py-2 text-xs font-bold text-[#dca03a] hover:opacity-90"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Deactivate Member Reason Modal */}
+      {deactivatingMember && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setDeactivatingMember(null)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-slate-900">
+              Deactivate Member Account
+            </h3>
+            <p className="mt-1 text-xs text-slate-600">
+              Select a reason for deactivating{" "}
+              <span className="font-semibold text-slate-900">
+                {deactivatingMember.fullName}
+              </span>{" "}
+              ({deactivatingMember.email}). They will not be able to sign in or
+              borrow until reactivated.
+            </p>
+
+            <div className="mt-4 space-y-2">
+              <p className="text-[11px] font-bold tracking-wider text-slate-500 uppercase">
+                Reason(s) for Deactivation *
+              </p>
+              {ADMIN_DEACTIVATE_REASONS.map((reason) => {
+                const checked = deactivateReasons.includes(reason);
+                return (
+                  <label
+                    key={reason}
+                    className={`flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2 text-xs transition ${
+                      checked
+                        ? "border-rose-300 bg-rose-50/70 font-semibold text-rose-900"
+                        : "border-slate-200 bg-slate-50/60 text-slate-700 hover:border-slate-300"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => {
+                        setDeactivateError(null);
+                        setDeactivateReasons((prev) =>
+                          prev.includes(reason)
+                            ? prev.filter((r) => r !== reason)
+                            : [...prev, reason]
+                        );
+                      }}
+                      className="h-3.5 w-3.5 accent-rose-600"
+                    />
+                    <span>{reason}</span>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="mt-3">
+              <label
+                htmlFor="admin-deactivate-note"
+                className="mb-1 block text-xs font-medium text-slate-600"
+              >
+                Additional Details{" "}
+                {deactivateReasons.includes("Other") ? "*" : "(Optional)"}
+              </label>
+              <textarea
+                id="admin-deactivate-note"
+                rows={3}
+                value={deactivateNote}
+                onChange={(e) => {
+                  setDeactivateError(null);
+                  setDeactivateNote(e.target.value);
+                }}
+                placeholder="Provide details or instructions for the member..."
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
+              />
+            </div>
+
+            {deactivateError && (
+              <p className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                {deactivateError}
+              </p>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2.5 border-t border-slate-100 pt-4">
+              <button
+                type="button"
+                onClick={() => setDeactivatingMember(null)}
+                className="cursor-pointer rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyId === deactivatingMember.email}
+                onClick={async () => {
+                  const trimmedNote = deactivateNote.trim();
+                  if (
+                    deactivateReasons.length === 0 &&
+                    trimmedNote.length === 0
+                  ) {
+                    setDeactivateError(
+                      "Please select at least one reason or enter details before deactivating."
+                    );
+                    return;
+                  }
+                  if (
+                    deactivateReasons.includes("Other") &&
+                    trimmedNote.length === 0
+                  ) {
+                    setDeactivateError(
+                      "Please enter details for selecting 'Other'."
+                    );
+                    return;
+                  }
+                  const ok = await handleMemberUpdate(
+                    deactivatingMember.email,
+                    {
+                      deactivated: true,
+                      deactivationReasons:
+                        deactivateReasons.length > 0
+                          ? deactivateReasons
+                          : ["Reason provided in note"],
+                      deactivationNote: trimmedNote || undefined,
+                    }
+                  );
+                  if (ok) {
+                    setDeactivatingMember(null);
+                  }
+                }}
+                className="cursor-pointer rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                {busyId === deactivatingMember.email
+                  ? "Deactivating..."
+                  : "Confirm Deactivate"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Decline Request Confirmation & Reason Modal */}
+      {decliningRequest && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setDecliningRequest(null)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-slate-900">
+              Decline Request?
+            </h3>
+            <p className="mt-1 text-xs text-slate-600">
+              Are you sure you want to decline{" "}
+              <span className="font-mono font-bold text-[#b57917]">
+                {decliningRequest.requestCode}
+              </span>{" "}
+              ({decliningRequest.equipmentName}) for{" "}
+              <span className="font-semibold text-slate-900">
+                {decliningRequest.borrowerName}
+              </span>
+              ? Please state a reason below.
+            </p>
+
+            <div className="mt-4">
+              <label
+                htmlFor="decline-reason-box"
+                className="mb-1.5 block text-xs font-semibold text-slate-700"
+              >
+                Reason for Declining *
+              </label>
+              <textarea
+                id="decline-reason-box"
+                rows={3}
+                value={declineReasonText}
+                onChange={(e) => {
+                  setDeclineReasonError(null);
+                  setDeclineReasonText(e.target.value);
+                }}
+                placeholder="e.g. Equipment reserved for scheduled lab exam, or incomplete request letter..."
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-[#dca03a] focus:bg-white"
+              />
+              {declineReasonError && (
+                <p className="mt-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                  {declineReasonError}
+                </p>
+              )}
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2.5 border-t border-slate-100 pt-4">
+              <button
+                type="button"
+                onClick={() => setDecliningRequest(null)}
+                className="cursor-pointer rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyId === decliningRequest.id}
+                onClick={async () => {
+                  const trimmed = declineReasonText.trim();
+                  if (trimmed.length < 3) {
+                    setDeclineReasonError(
+                      "Please state a reason before declining this request."
+                    );
+                    return;
+                  }
+                  const ok = await handleUpdateRequestStatus(
+                    decliningRequest.id,
+                    "Declined",
+                    undefined,
+                    trimmed
+                  );
+                  if (ok) {
+                    setDecliningRequest(null);
+                  }
+                }}
+                className="cursor-pointer rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                {busyId === decliningRequest.id
+                  ? "Declining..."
+                  : "Confirm Decline"}
               </button>
             </div>
           </div>

@@ -5,6 +5,7 @@ import {
   EMAIL_REGEX,
   getMemberByEmail,
   normalizeEmail,
+  recordAuditLog,
   updateAuthPassword,
   verifyPassword,
 } from "@/lib/university-store";
@@ -94,6 +95,16 @@ export async function POST(request: Request) {
           body: { error: `Failed to update password: ${updateError}` },
         };
       }
+
+      await recordAuditLog({
+        actorName: account.fullName,
+        actorEmail: account.email,
+        actorRole: "Member",
+        category: "Auth",
+        action: "Password Changed",
+        target: account.fullName,
+        details: "Member updated their account password.",
+      });
 
       return {
         status: 200,

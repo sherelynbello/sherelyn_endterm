@@ -331,6 +331,8 @@ export default function FacilityCalendarModal({
           >
             {facility.condition === "Under Maintenance"
               ? "Under Maintenance"
+              : facility.condition === "Needs Repair"
+              ? "Needs Repair"
               : isFacilityDisabled
               ? "Currently Unavailable"
               : "Request Facility"}

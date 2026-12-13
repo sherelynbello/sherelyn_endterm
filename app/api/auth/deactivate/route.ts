@@ -8,6 +8,7 @@ import {
   getMemberByEmail,
   normalizeEmail,
   recordAuditLog,
+  serializeStudent,
   verifyPassword,
 } from "@/lib/university-store";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -30,10 +31,26 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const email = normalizeEmail(searchParams.get("email") ?? "");
   if (!EMAIL_REGEX.test(email)) {
-    return NextResponse.json({ accountRequest: null });
+    return NextResponse.json({
+      accountRequest: null,
+      accountStatus: "active" as const,
+      student: null,
+    });
   }
-  const accountRequest = await getLatestAccountRequest(email);
-  return NextResponse.json({ accountRequest });
+  const [accountRequest, member] = await Promise.all([
+    getLatestAccountRequest(email),
+    getMemberByEmail(email),
+  ]);
+  const accountStatus = !member
+    ? ("deleted" as const)
+    : member.deactivated
+    ? ("deactivated" as const)
+    : ("active" as const);
+  return NextResponse.json({
+    accountRequest,
+    accountStatus,
+    student: member ? serializeStudent(member) : null,
+  });
 }
 
 export async function POST(request: Request) {
@@ -191,6 +208,16 @@ export async function DELETE(request: Request) {
       }
 
       await deletePendingAccountRequests(email);
+
+      await recordAuditLog({
+        actorName: email,
+        actorEmail: email,
+        actorRole: "Member",
+        category: "Account",
+        action: "Account Request Cancelled",
+        target: email,
+        details: "Member cancelled their pending deactivation or deletion request.",
+      });
 
       return {
         status: 200,

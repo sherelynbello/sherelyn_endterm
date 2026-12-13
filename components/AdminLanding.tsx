@@ -1,7 +1,6 @@
 "use client";
 
 import Image from "next/image";
-import Link from "next/link";
 import { FormEvent, useRef, useState } from "react";
 import AdminPortal, { AdminProfile } from "@/components/AdminPortal";
 import { createIdempotencyKey, postIdempotent } from "@/lib/idempotent-fetch";
@@ -188,6 +187,7 @@ export default function AdminLanding() {
 
             <form
               onSubmit={handleSubmit}
+              autoComplete="off"
               noValidate
               className="mt-5 space-y-4"
             >
@@ -200,8 +200,11 @@ export default function AdminLanding() {
                 </label>
                 <input
                   id="admin-email"
+                  name="admin_email_input"
                   type="email"
-                  autoComplete="email"
+                  autoComplete="off"
+                  readOnly
+                  onFocus={(e) => e.currentTarget.removeAttribute("readonly")}
                   value={email}
                   onChange={(e) => {
                     setEmail(e.target.value);
@@ -229,8 +232,11 @@ export default function AdminLanding() {
                 <div className="relative">
                   <input
                     id="admin-password"
+                    name="admin_password_input"
                     type={showPassword ? "text" : "password"}
-                    autoComplete="current-password"
+                    autoComplete="new-password"
+                    readOnly
+                    onFocus={(e) => e.currentTarget.removeAttribute("readonly")}
                     value={password}
                     onChange={(e) => {
                       setPassword(e.target.value);

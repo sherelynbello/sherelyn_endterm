@@ -1,6 +1,7 @@
 import { randomInt } from "crypto";
 import { NextResponse } from "next/server";
 import { withIdempotency } from "@/lib/idempotency";
+import { isSmtpConfigured, sendVerificationEmail } from "@/lib/mailer";
 import { validateStrongPassword } from "@/lib/password";
 import {
   deletePasswordReset,
@@ -18,6 +19,7 @@ interface ForgotPasswordPayload {
   email?: string;
   code?: string;
   newPassword?: string;
+  verifyOnly?: boolean;
 }
 
 const RESET_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -38,6 +40,7 @@ export async function POST(request: Request) {
       const email = normalizeEmail(parsed.data.email ?? "");
       const code = (parsed.data.code ?? "").trim();
       const newPassword = parsed.data.newPassword ?? "";
+      const verifyOnly = parsed.data.verifyOnly === true;
 
       if (!EMAIL_REGEX.test(email)) {
         return {
@@ -46,20 +49,12 @@ export async function POST(request: Request) {
         };
       }
 
-      // Step 2: Verify reset code and set new password
-      if (code || newPassword) {
+      // Step 2: Verify reset code (either verifyOnly or with newPassword)
+      if (verifyOnly || code || newPassword) {
         if (!/^\d{6}$/.test(code)) {
           return {
             status: 400,
             body: { error: "Enter the 6-digit reset verification code." },
-          };
-        }
-
-        const passwordError = validateStrongPassword(newPassword);
-        if (passwordError) {
-          return {
-            status: 400,
-            body: { error: passwordError },
           };
         }
 
@@ -79,6 +74,24 @@ export async function POST(request: Request) {
           return {
             status: 400,
             body: { error: "Invalid verification code." },
+          };
+        }
+
+        if (verifyOnly) {
+          return {
+            status: 200,
+            body: {
+              codeVerified: true,
+              message: "Code verified! You can now enter your new password.",
+            },
+          };
+        }
+
+        const passwordError = validateStrongPassword(newPassword);
+        if (passwordError) {
+          return {
+            status: 400,
+            body: { error: passwordError },
           };
         }
 
@@ -119,6 +132,16 @@ export async function POST(request: Request) {
         };
       }
 
+      if (!isSmtpConfigured()) {
+        return {
+          status: 503,
+          body: {
+            error:
+              "Email delivery is not configured. Please check SMTP settings in .env.local.",
+          },
+        };
+      }
+
       const generatedCode = String(randomInt(100000, 1000000));
       await upsertPasswordReset(
         email,
@@ -126,12 +149,29 @@ export async function POST(request: Request) {
         Date.now() + RESET_TTL_MS
       );
 
+      try {
+        await sendVerificationEmail({
+          to: email,
+          purpose: "reset",
+          code: generatedCode,
+          recipientName: account.firstName,
+        });
+      } catch {
+        await deletePasswordReset(email);
+        return {
+          status: 502,
+          body: {
+            error:
+              "Unable to send password reset code. Please verify your SMTP configuration and try again.",
+          },
+        };
+      }
+
       return {
         status: 200,
         body: {
           codeSent: true,
-          demoResetCode: generatedCode,
-          message: `Verification code for ${email}: ${generatedCode}. Enter this 6-digit code to set a new password.`,
+          message: `Verification code sent to ${email}. Check your inbox (and spam folder) and enter the 6-digit code to set a new password.`,
         },
       };
     }

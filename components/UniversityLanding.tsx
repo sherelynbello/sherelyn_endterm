@@ -1,7 +1,6 @@
 "use client";
 
 import Image from "next/image";
-import Link from "next/link";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import BirthdatePicker from "@/components/BirthdatePicker";
 import CustomDropdown from "@/components/CustomDropdown";
@@ -59,8 +58,10 @@ export default function UniversityLanding() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
 
-  // Forgot password 2-step state
-  const [forgotStep, setForgotStep] = useState<"request" | "reset">("request");
+  // Forgot password 3-step state: request -> verify-code -> reset
+  const [forgotStep, setForgotStep] = useState<
+    "request" | "verify-code" | "reset"
+  >("request");
   const [resetCode, setResetCode] = useState("");
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [resetConfirmPassword, setResetConfirmPassword] = useState("");
@@ -230,10 +231,11 @@ const LANDING_FIELD_IDS: Record<string, string> = {
       if (!/^\d{6}$/.test(verificationCode.trim())) {
         errors.verificationCode = "Enter the 6-digit verification code.";
       }
-    } else if (mode === "forgot" && forgotStep === "reset") {
+    } else if (mode === "forgot" && forgotStep === "verify-code") {
       if (!/^\d{6}$/.test(resetCode.trim())) {
         errors.resetCode = "Enter the 6-digit verification code.";
       }
+    } else if (mode === "forgot" && forgotStep === "reset") {
       const resetPasswordError = validateStrongPassword(resetNewPassword);
       if (resetPasswordError) {
         errors.resetNewPassword = resetPasswordError;
@@ -509,12 +511,53 @@ const LANDING_FIELD_IDS: Record<string, string> = {
           }
 
           rotateIdempotencyKey();
-          setForgotStep("reset");
+          setResetCode("");
+          setForgotStep("verify-code");
           setNotice({
             type: "success",
             message:
               res.data.message ??
               "Reset instructions sent to your email address.",
+          });
+        } else if (forgotStep === "verify-code") {
+          const res = await postIdempotent<{
+            message?: string;
+            error?: string;
+            codeVerified?: boolean;
+          }>(
+            "/api/auth/forgot-password",
+            {
+              email: trimmedEmail,
+              code: resetCode.trim(),
+              verifyOnly: true,
+            },
+            idempotencyKey
+          );
+
+          if (res.status === 429) {
+            setCooldownUntil(Date.now() + 10_000);
+            setNotice({
+              type: "error",
+              message:
+                res.data.error ?? "Too many requests. Please try again later.",
+            });
+            return;
+          }
+
+          if (!res.ok) {
+            const msg = res.data.error ?? "Invalid verification code.";
+            setFieldErrors((prev) => ({ ...prev, resetCode: msg }));
+            scrollToFieldById("reset-code");
+            return;
+          }
+
+          rotateIdempotencyKey();
+          setForgotStep("reset");
+          setNotice({
+            type: "success",
+            message:
+              res.data.message ??
+              "Code verified! You can now enter your new password.",
           });
         } else {
           const res = await postIdempotent<{
@@ -684,7 +727,9 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                   ? `Enter the 6-digit verification code sent to ${email.trim().toLowerCase()}.`
                   : forgotStep === "request"
                   ? "Enter your email address to receive a 6-digit password reset code."
-                  : `Enter the 6-digit code sent to ${email.trim().toLowerCase()} and choose a new password.`}
+                  : forgotStep === "verify-code"
+                  ? `Enter the 6-digit code sent to ${email.trim().toLowerCase()} to verify.`
+                  : "Code verified. Enter your new password below."}
               </p>
             )}
 
@@ -1035,41 +1080,88 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                 </div>
               )}
 
-              {/* Forgot Password Step 2: Code + New Password */}
-              {mode === "forgot" && forgotStep === "reset" && (
-                <>
-                  <div>
+              {/* Forgot Password Step 2: Verify 6-Digit Code */}
+              {mode === "forgot" && forgotStep === "verify-code" && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
                     <label
                       htmlFor="reset-code"
-                      className="mb-1.5 block text-xs font-medium text-slate-200"
+                      className="block text-xs font-medium text-slate-200"
                     >
                       6-Digit Verification Code
                     </label>
-                    <input
-                      id="reset-code"
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      placeholder="000000"
-                      value={resetCode}
-                      onChange={(e) =>
-                        updateField(
-                          setResetCode,
-                          "resetCode",
-                          e.target.value.replace(/\D/g, "")
-                        )
-                      }
-                      className={`${inputBase} text-center font-mono text-lg tracking-[0.35em] ${
-                        fieldErrors.resetCode ? inputError : inputNormal
-                      }`}
-                    />
-                    {fieldErrors.resetCode && (
-                      <p className="mt-1 text-xs text-rose-300">
-                        {fieldErrors.resetCode}
-                      </p>
-                    )}
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={async () => {
+                        if (inFlightRef.current || isSubmitting) return;
+                        if (!checkSpamLimit()) return;
+                        inFlightRef.current = true;
+                        setIsSubmitting(true);
+                        setNotice(null);
+                        try {
+                          const res = await postIdempotent<{
+                            message?: string;
+                            error?: string;
+                          }>(
+                            "/api/auth/forgot-password",
+                            { email: email.trim().toLowerCase() },
+                            getOrCreateIdempotencyKey()
+                          );
+                          if (!res.ok) {
+                            setNotice({
+                              type: "error",
+                              message:
+                                res.data.error ?? "Unable to resend code.",
+                            });
+                            return;
+                          }
+                          rotateIdempotencyKey();
+                          setNotice({
+                            type: "success",
+                            message:
+                              res.data.message ??
+                              "A new reset code has been sent to your email.",
+                          });
+                        } finally {
+                          inFlightRef.current = false;
+                          setIsSubmitting(false);
+                        }
+                      }}
+                      className="cursor-pointer text-xs font-semibold text-[#f0b84c] hover:underline disabled:opacity-50"
+                    >
+                      Resend code
+                    </button>
                   </div>
+                  <input
+                    id="reset-code"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="000000"
+                    value={resetCode}
+                    onChange={(e) =>
+                      updateField(
+                        setResetCode,
+                        "resetCode",
+                        e.target.value.replace(/\D/g, "")
+                      )
+                    }
+                    className={`${inputBase} text-center font-mono text-lg tracking-[0.35em] ${
+                      fieldErrors.resetCode ? inputError : inputNormal
+                    }`}
+                  />
+                  {fieldErrors.resetCode && (
+                    <p className="mt-1 text-xs text-rose-300">
+                      {fieldErrors.resetCode}
+                    </p>
+                  )}
+                </div>
+              )}
 
+              {/* Forgot Password Step 3: New Password (unlocked after code matches) */}
+              {mode === "forgot" && forgotStep === "reset" && (
+                <>
                   <PasswordField
                     id="reset-new-password"
                     label="New Password"
@@ -1206,6 +1298,8 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                     ? "Sign Up"
                     : forgotStep === "request"
                     ? "Send Reset Code"
+                    : forgotStep === "verify-code"
+                    ? "Verify Code"
                     : "Reset Password"}
                 </button>
 

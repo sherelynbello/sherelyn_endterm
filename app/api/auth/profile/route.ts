@@ -10,6 +10,7 @@ import {
   normalizeEmail,
   reassignAccountRequestsEmail,
   reassignRequestsEmail,
+  recordAuditLog,
   serializeStudent,
   updateAuthEmail,
   updateMemberProfile,
@@ -208,6 +209,20 @@ export async function POST(request: Request) {
     }
 
     const updated = await getMemberByEmail(email);
+
+    if (updated) {
+      await recordAuditLog({
+        actorName: updated.fullName,
+        actorEmail: updated.email,
+        actorRole: "Member",
+        category: "Account",
+        action: "Profile Updated",
+        target: `${updated.fullName} (${updated.memberRole ?? "Member"})`,
+        details: `Updated member profile${
+          updated.memberId ? ` (ID: ${updated.memberId})` : ""
+        }${updated.course ? ` · ${updated.course}` : ""}.`,
+      });
+    }
 
     return {
       status: 200,

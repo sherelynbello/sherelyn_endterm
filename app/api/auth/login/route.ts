@@ -4,6 +4,7 @@ import {
   EMAIL_REGEX,
   getMemberByEmail,
   normalizeEmail,
+  recordAuditLog,
   serializeStudent,
   verifyPassword,
 } from "@/lib/university-store";
@@ -73,6 +74,16 @@ export async function POST(request: Request) {
         },
       };
     }
+
+    await recordAuditLog({
+      actorName: account.fullName,
+      actorEmail: account.email,
+      actorRole: "Member",
+      category: "Auth",
+      action: "Member Signed In",
+      target: account.fullName,
+      details: `${account.memberRole ?? "Member"} signed in to the borrower portal.`,
+    });
 
     return {
       status: 200,

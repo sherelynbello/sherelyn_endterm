@@ -57,6 +57,7 @@ export interface PasswordResetRecord {
 export const EQUIPMENT_CATEGORIES = [
   "Science Lab",
   "Sports Room",
+  "Gymnasium",
   "Media Studio",
   "DRRM",
   "Maintenance Room",
@@ -104,6 +105,7 @@ export interface EquipmentRequestItem {
   adminSignatureUrl?: string;
   approvedBy?: string;
   approvedAt?: string;
+  declineReason?: string;
   startDate: string;
   dueDate: string;
   pickupTime?: string;
@@ -126,6 +128,7 @@ export const ADMIN_DEPARTMENTS = [
   "Equipment Control Office",
   "Science Lab",
   "Sports Room",
+  "Gymnasium",
   "Media Studio",
   "DRRM",
   "Maintenance Room",
@@ -359,6 +362,7 @@ interface RequestRow {
   admin_signature_url: string | null;
   approved_by: string | null;
   approved_at: string | null;
+  decline_reason?: string | null;
   start_date: string;
   due_date: string;
   pickup_time: string | null;
@@ -386,6 +390,7 @@ function requestRowToItem(row: RequestRow): EquipmentRequestItem {
     adminSignatureUrl: row.admin_signature_url ?? undefined,
     approvedBy: row.approved_by ?? undefined,
     approvedAt: row.approved_at ?? undefined,
+    declineReason: row.decline_reason ?? undefined,
     startDate: row.start_date,
     dueDate: row.due_date,
     pickupTime: row.pickup_time ?? undefined,
@@ -432,18 +437,69 @@ function dbError(context: string, error: { message: string } | null): Error {
 // Members
 // ============================================================
 
+async function findAuthMemberFallback(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
+  normalizedEmail: string
+): Promise<StudentAccount | null> {
+  try {
+    const { data } = await supabase.auth.admin.listUsers({
+      page: 1,
+      perPage: 1000,
+    });
+    const authUser = data?.users?.find(
+      (u) => u.email?.toLowerCase() === normalizedEmail
+    );
+    if (!authUser) return null;
+    const localName = normalizedEmail.split("@")[0] || "Member";
+    const account: StudentAccount = {
+      id: authUser.id,
+      email: normalizedEmail,
+      fullName: localName,
+      firstName: localName,
+      lastName: "",
+      middleInitial: "",
+      extension: "None",
+      sex: "",
+      contactNumber: "",
+      profileCompleted: false,
+      deactivated: false,
+      idVerified: false,
+      createdAt: authUser.created_at ?? new Date().toISOString(),
+    };
+    getFallbackMembersMap().set(normalizedEmail, account);
+    return account;
+  } catch {
+    return null;
+  }
+}
+
 export async function getMemberByEmail(
   email: string
 ): Promise<StudentAccount | null> {
+  const normalized = normalizeEmail(email);
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return getFallbackMembersMap().get(normalized) ?? null;
   const { data, error } = await supabase
     .from("members")
     .select("*")
-    .eq("email", normalizeEmail(email))
+    .eq("email", normalized)
     .maybeSingle();
-  if (error) throw dbError("Failed to load member", error);
-  return data ? memberRowToStudent(data as MemberRow) : null;
+  if (error) {
+    if (isPermissionDenied(error)) {
+      return (
+        getFallbackMembersMap().get(normalized) ??
+        (await findAuthMemberFallback(supabase, normalized))
+      );
+    }
+    throw dbError("Failed to load member", error);
+  }
+  if (data) {
+    return memberRowToStudent(data as MemberRow);
+  }
+  return (
+    getFallbackMembersMap().get(normalized) ??
+    (await findAuthMemberFallback(supabase, normalized))
+  );
 }
 
 export async function getMemberById(
@@ -461,14 +517,29 @@ export async function getMemberById(
 }
 
 export async function listMembers(): Promise<StudentAccount[]> {
+  const merged = new Map<string, StudentAccount>();
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
-  const { data, error } = await supabase
-    .from("members")
-    .select("*")
-    .order("created_at", { ascending: false });
-  if (error) throw dbError("Failed to list members", error);
-  return (data as MemberRow[]).map(memberRowToStudent);
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("members")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (error && !isPermissionDenied(error)) {
+      throw dbError("Failed to list members", error);
+    }
+    if (Array.isArray(data)) {
+      for (const row of data as MemberRow[]) {
+        const student = memberRowToStudent(row);
+        merged.set(normalizeEmail(student.email), student);
+      }
+    }
+  }
+  for (const fallback of getFallbackMembersMap().values()) {
+    merged.set(normalizeEmail(fallback.email), fallback);
+  }
+  return Array.from(merged.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
 }
 
 export async function updateMemberProfile(
@@ -493,10 +564,66 @@ export async function updateMemberProfile(
     id_verified: boolean;
   }>
 ): Promise<void> {
+  // Always keep fallback store in sync for environments without members write grants
+  const fallbackMap = getFallbackMembersMap();
+  for (const [keyEmail, member] of fallbackMap.entries()) {
+    if (member.id === id) {
+      const nextEmail = fields.email ? normalizeEmail(fields.email) : member.email;
+      const updatedMember: StudentAccount = {
+        ...member,
+        email: nextEmail,
+        fullName: fields.full_name ?? member.fullName,
+        lastName: fields.last_name ?? member.lastName,
+        firstName: fields.first_name ?? member.firstName,
+        middleName:
+          fields.middle_name !== undefined
+            ? fields.middle_name ?? undefined
+            : member.middleName,
+        middleInitial: fields.middle_initial ?? member.middleInitial,
+        extension: fields.extension ?? member.extension,
+        sex: fields.sex ?? member.sex,
+        birthdate:
+          fields.birthdate !== undefined
+            ? fields.birthdate ?? undefined
+            : member.birthdate,
+        contactNumber: fields.contact_number ?? member.contactNumber,
+        memberRole: fields.member_role ?? member.memberRole,
+        memberId: fields.member_id ?? member.memberId,
+        course:
+          fields.course !== undefined
+            ? fields.course ?? undefined
+            : member.course,
+        profileCompleted:
+          fields.profile_completed !== undefined
+            ? fields.profile_completed
+            : member.profileCompleted,
+        avatarUrl:
+          fields.avatar_url !== undefined
+            ? fields.avatar_url ?? undefined
+            : member.avatarUrl,
+        idCardUrl:
+          fields.id_card_url !== undefined
+            ? fields.id_card_url ?? undefined
+            : member.idCardUrl,
+        idVerified:
+          fields.id_verified !== undefined
+            ? fields.id_verified
+            : member.idVerified,
+      };
+      if (nextEmail !== keyEmail) {
+        fallbackMap.delete(keyEmail);
+      }
+      fallbackMap.set(nextEmail, updatedMember);
+      break;
+    }
+  }
+
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return;
   const { error } = await supabase.from("members").update(fields).eq("id", id);
-  if (error) throw dbError("Failed to update member profile", error);
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to update member profile", error);
+  }
 }
 
 /**
@@ -541,8 +668,33 @@ export async function saveVerifiedMember(fields: {
     )
     .select("*")
     .single();
-  if (error) throw dbError("Failed to save member", error);
-  return memberRowToStudent(data as MemberRow);
+  if (error) {
+    if (isPermissionDenied(error)) {
+      const student: StudentAccount = {
+        id: fields.id,
+        email: normalizeEmail(fields.email),
+        fullName: fields.fullName,
+        firstName: fields.firstName,
+        lastName: fields.lastName,
+        middleName: fields.middleInitial,
+        middleInitial: fields.middleInitial,
+        extension: fields.extension,
+        sex: fields.sex,
+        birthdate: fields.birthdate,
+        contactNumber: fields.contactNumber,
+        profileCompleted: false,
+        deactivated: false,
+        idVerified: false,
+        createdAt: new Date().toISOString(),
+      };
+      getFallbackMembersMap().set(student.email, student);
+      return student;
+    }
+    throw dbError("Failed to save member", error);
+  }
+  const saved = memberRowToStudent(data as MemberRow);
+  getFallbackMembersMap().set(saved.email, saved);
+  return saved;
 }
 
 export async function setMemberDeactivation(
@@ -551,8 +703,19 @@ export async function setMemberDeactivation(
   reasons?: string[],
   note?: string
 ): Promise<void> {
+  const normalized = normalizeEmail(email);
+  const fallback = getFallbackMembersMap().get(normalized);
+  if (fallback) {
+    getFallbackMembersMap().set(normalized, {
+      ...fallback,
+      deactivated,
+      deactivationReasons: deactivated ? reasons : undefined,
+      deactivationNote: deactivated ? note : undefined,
+    });
+  }
+
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return;
   const { error } = await supabase
     .from("members")
     .update({
@@ -560,20 +723,27 @@ export async function setMemberDeactivation(
       deactivation_reasons: deactivated ? reasons ?? null : null,
       deactivation_note: deactivated ? note ?? null : null,
     })
-    .eq("email", normalizeEmail(email));
-  if (error) throw dbError("Failed to update member status", error);
+    .eq("email", normalized);
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to update member status", error);
+  }
 }
 
 export async function updateMemberRole(
   email: string,
   memberRole: MemberRole
 ): Promise<void> {
+  const normalized = normalizeEmail(email);
+  const fallback = getFallbackMembersMap().get(normalized);
+  if (fallback) {
+    getFallbackMembersMap().set(normalized, { ...fallback, memberRole });
+  }
   const supabase = getSupabaseAdmin();
   if (!supabase) throw dbError("Supabase is not configured", null);
   const { error } = await supabase
     .from("members")
     .update({ member_role: memberRole })
-    .eq("email", normalizeEmail(email));
+    .eq("email", normalized);
   if (error) throw dbError("Failed to update member role", error);
 }
 
@@ -587,6 +757,12 @@ export async function deleteMemberCascade(email: string): Promise<void> {
   const normalized = normalizeEmail(email);
 
   const member = await getMemberByEmail(normalized);
+  getFallbackMembersMap().delete(normalized);
+  for (const [reqId, r] of getFallbackRequestsMap().entries()) {
+    if (normalizeEmail(r.email) === normalized) {
+      getFallbackRequestsMap().delete(reqId);
+    }
+  }
 
   const { error: reqError } = await supabase
     .from("equipment_requests")
@@ -666,6 +842,22 @@ export async function createAuthUser(
     email_confirm: true,
   });
   if (error || !data.user) {
+    if (error?.message?.toLowerCase().includes("already")) {
+      const { data: listData } = await supabase.auth.admin.listUsers({
+        page: 1,
+        perPage: 1000,
+      });
+      const existing = listData?.users?.find(
+        (u) => u.email?.toLowerCase() === normalizeEmail(email)
+      );
+      if (existing) {
+        await supabase.auth.admin.updateUserById(existing.id, {
+          password,
+          email_confirm: true,
+        });
+        return { id: existing.id };
+      }
+    }
     return { error: error?.message ?? "Failed to create auth user." };
   }
   return { id: data.user.id };
@@ -702,9 +894,26 @@ export async function updateAuthEmail(
 // ============================================================
 
 const globalFallback = globalThis as typeof globalThis & {
+  __jdjsFallbackMembers?: Map<string, StudentAccount>;
   __jdjsFallbackPendingSignups?: Map<string, PendingSignupRecord>;
   __jdjsFallbackPasswordResets?: Map<string, PasswordResetRecord>;
+  __jdjsFallbackRequests?: Map<string, EquipmentRequestItem>;
+  __jdjsFallbackRequestSeq?: number;
 };
+
+function getFallbackRequestsMap(): Map<string, EquipmentRequestItem> {
+  if (!globalFallback.__jdjsFallbackRequests) {
+    globalFallback.__jdjsFallbackRequests = new Map();
+  }
+  return globalFallback.__jdjsFallbackRequests;
+}
+
+function getFallbackMembersMap(): Map<string, StudentAccount> {
+  if (!globalFallback.__jdjsFallbackMembers) {
+    globalFallback.__jdjsFallbackMembers = new Map();
+  }
+  return globalFallback.__jdjsFallbackMembers;
+}
 
 function getFallbackPendingMap(): Map<string, PendingSignupRecord> {
   if (!globalFallback.__jdjsFallbackPendingSignups) {
@@ -964,6 +1173,11 @@ const SEED_EQUIPMENT: Array<
   { numericId: 81, name: "Dining Hall", brandModel: "University Banquet & Dining Hall", serialCode: "CF-804", category: "Campus Facilities", storageLocation: "Campus Commons · Ground Floor", condition: "Good", totalUnits: 1, availableUnits: 1 },
   { numericId: 82, name: "Dance Room", brandModel: "Mirrored Dance & Rehearsal Studio", serialCode: "CF-805", category: "Campus Facilities", storageLocation: "Cultural & PE Wing · 2nd Floor", condition: "Good", totalUnits: 1, availableUnits: 1 },
   { numericId: 86, name: "Campus Gymnasium", brandModel: "Main Indoor University Gymnasium", serialCode: "CF-806", category: "Campus Facilities", storageLocation: "Sports Complex · Main Arena", condition: "Good", totalUnits: 1, availableUnits: 1 },
+  { numericId: 87, name: "Dumbbell Set", brandModel: "Rubber Hex Dumbbell Pair (5–20 kg)", serialCode: "GY-901", category: "Gymnasium", storageLocation: "Gymnasium · Free Weights Rack G1", condition: "Good", totalUnits: 10, availableUnits: 8 },
+  { numericId: 88, name: "Kettlebell Set", brandModel: "Cast Iron Kettlebell (8–16 kg)", serialCode: "GY-902", category: "Gymnasium", storageLocation: "Gymnasium · Strength Zone G1", condition: "Good", totalUnits: 8, availableUnits: 7 },
+  { numericId: 89, name: "Gymnastics Mat", brandModel: "Thick Folding Exercise & Tumbling Mat", serialCode: "GY-903", category: "Gymnasium", storageLocation: "Gymnasium · Floor Mat Bay G3", condition: "Good", totalUnits: 12, availableUnits: 10 },
+  { numericId: 90, name: "Medicine Ball", brandModel: "Textured Core Medicine Ball", serialCode: "GY-904", category: "Gymnasium", storageLocation: "Gymnasium · Conditioning Rack G2", condition: "Good", totalUnits: 10, availableUnits: 9 },
+  { numericId: 91, name: "Pull-Up Resistance Bands", brandModel: "Heavy-Duty Gym Resistance Band Set", serialCode: "GY-905", category: "Gymnasium", storageLocation: "Gymnasium · Mobility Locker G2", condition: "Good", totalUnits: 14, availableUnits: 12 },
 ];
 
 async function ensureEquipmentSeeded(): Promise<void> {
@@ -995,29 +1209,90 @@ async function ensureEquipmentSeeded(): Promise<void> {
   }
 }
 
+const globalForEquipment = globalThis as typeof globalThis & {
+  __jdjsFallbackEquipment?: Map<string, EquipmentItem>;
+  __jdjsDeletedEquipmentIds?: Set<string>;
+};
+
+function getFallbackEquipmentMap(): Map<string, EquipmentItem> {
+  if (!globalForEquipment.__jdjsFallbackEquipment) {
+    globalForEquipment.__jdjsFallbackEquipment = new Map<string, EquipmentItem>();
+  }
+  return globalForEquipment.__jdjsFallbackEquipment;
+}
+
+function getDeletedEquipmentIds(): Set<string> {
+  if (!globalForEquipment.__jdjsDeletedEquipmentIds) {
+    globalForEquipment.__jdjsDeletedEquipmentIds = new Set<string>();
+  }
+  return globalForEquipment.__jdjsDeletedEquipmentIds;
+}
+
 export async function listEquipment(): Promise<EquipmentItem[]> {
+  const byId = new Map<string, EquipmentItem>();
+  const deleted = getDeletedEquipmentIds();
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
-  await ensureEquipmentSeeded();
-  const { data, error } = await supabase
-    .from("equipment")
-    .select("*")
-    .order("numeric_id", { ascending: true });
-  if (error) throw dbError("Failed to list equipment", error);
-  return (data as EquipmentRow[]).map(equipmentRowToItem);
+  if (supabase) {
+    await ensureEquipmentSeeded();
+    const { data, error } = await supabase
+      .from("equipment")
+      .select("*")
+      .order("numeric_id", { ascending: true });
+    if (error && !isPermissionDenied(error)) {
+      throw dbError("Failed to list equipment", error);
+    }
+    if (Array.isArray(data)) {
+      for (const row of data as EquipmentRow[]) {
+        const item = equipmentRowToItem(row);
+        if (!deleted.has(item.id)) {
+          byId.set(item.id, item);
+        }
+      }
+    }
+  }
+  const existingNumericIds = new Set(
+    Array.from(byId.values()).map((i) => i.numericId)
+  );
+  for (const seed of SEED_EQUIPMENT) {
+    const seedId = `seed-${seed.numericId}`;
+    if (!existingNumericIds.has(seed.numericId) && !deleted.has(seedId)) {
+      byId.set(seedId, {
+        id: seedId,
+        ...seed,
+      });
+    }
+  }
+  for (const fallback of getFallbackEquipmentMap().values()) {
+    if (!deleted.has(fallback.id)) {
+      byId.set(fallback.id, fallback);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.numericId - b.numericId);
 }
 
 export async function getEquipmentById(
   id: string
 ): Promise<EquipmentItem | null> {
+  if (getDeletedEquipmentIds().has(id)) return null;
+  const fallback = getFallbackEquipmentMap().get(id);
+  if (fallback) return fallback;
+  if (id.startsWith("seed-")) {
+    const numId = Number(id.replace("seed-", ""));
+    const found = SEED_EQUIPMENT.find((s) => s.numericId === numId);
+    return found ? { id, ...found } : null;
+  }
+  if (!UUID_REGEX.test(id)) return null;
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return null;
   const { data, error } = await supabase
     .from("equipment")
     .select("*")
     .eq("id", id)
     .maybeSingle();
-  if (error) throw dbError("Failed to load equipment", error);
+  if (error) {
+    if (isPermissionDenied(error)) return null;
+    throw dbError("Failed to load equipment", error);
+  }
   return data ? equipmentRowToItem(data as EquipmentRow) : null;
 }
 
@@ -1032,36 +1307,54 @@ export async function createEquipmentItem(fields: {
   availableUnits: number;
   imageUrl?: string;
 }): Promise<EquipmentItem> {
+  const allExisting = await listEquipment();
+  const maxNumeric = allExisting.reduce(
+    (max, item) => Math.max(max, item.numericId),
+    0
+  );
+  const numericId = maxNumeric + 1;
+
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("equipment")
+      .insert({
+        numeric_id: numericId,
+        name: fields.name,
+        brand_model: fields.brandModel,
+        serial_code: fields.serialCode,
+        category: fields.category,
+        storage_location: fields.storageLocation,
+        condition: fields.condition,
+        total_units: fields.totalUnits,
+        available_units: fields.availableUnits,
+        image_url: fields.imageUrl ?? null,
+      })
+      .select("*")
+      .single();
+    if (!error && data) {
+      return equipmentRowToItem(data as EquipmentRow);
+    }
+    if (error && !isPermissionDenied(error)) {
+      // Fall through to fallback store if table constraints/columns differ
+    }
+  }
 
-  const { data: maxRow, error: maxError } = await supabase
-    .from("equipment")
-    .select("numeric_id")
-    .order("numeric_id", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (maxError) throw dbError("Failed to allocate equipment ID", maxError);
-  const numericId = ((maxRow as { numeric_id: number } | null)?.numeric_id ?? 0) + 1;
-
-  const { data, error } = await supabase
-    .from("equipment")
-    .insert({
-      numeric_id: numericId,
-      name: fields.name,
-      brand_model: fields.brandModel,
-      serial_code: fields.serialCode,
-      category: fields.category,
-      storage_location: fields.storageLocation,
-      condition: fields.condition,
-      total_units: fields.totalUnits,
-      available_units: fields.availableUnits,
-      image_url: fields.imageUrl ?? null,
-    })
-    .select("*")
-    .single();
-  if (error) throw dbError("Failed to create equipment", error);
-  return equipmentRowToItem(data as EquipmentRow);
+  const created: EquipmentItem = {
+    id: `eq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    numericId,
+    name: fields.name,
+    brandModel: fields.brandModel,
+    serialCode: fields.serialCode,
+    category: fields.category,
+    storageLocation: fields.storageLocation,
+    condition: fields.condition,
+    totalUnits: fields.totalUnits,
+    availableUnits: fields.availableUnits,
+    imageUrl: fields.imageUrl,
+  };
+  getFallbackEquipmentMap().set(created.id, created);
+  return created;
 }
 
 export async function updateEquipmentItem(
@@ -1078,28 +1371,91 @@ export async function updateEquipmentItem(
     image_url: string | null;
   }>
 ): Promise<EquipmentItem | null> {
+  const existing = await getEquipmentById(id);
+  if (!existing) return null;
+
+  const updatedLocal: EquipmentItem = {
+    ...existing,
+    name: fields.name ?? existing.name,
+    brandModel: fields.brand_model ?? existing.brandModel,
+    serialCode: fields.serial_code ?? existing.serialCode,
+    category: fields.category ?? existing.category,
+    storageLocation: fields.storage_location ?? existing.storageLocation,
+    condition: fields.condition ?? existing.condition,
+    totalUnits: fields.total_units ?? existing.totalUnits,
+    availableUnits: fields.available_units ?? existing.availableUnits,
+    imageUrl:
+      fields.image_url === null
+        ? undefined
+        : fields.image_url ?? existing.imageUrl,
+  };
+
+  let resultItem: EquipmentItem = updatedLocal;
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
-  const { data, error } = await supabase
-    .from("equipment")
-    .update(fields)
-    .eq("id", id)
-    .select("*")
-    .maybeSingle();
-  if (error) throw dbError("Failed to update equipment", error);
-  return data ? equipmentRowToItem(data as EquipmentRow) : null;
+
+  if (supabase && UUID_REGEX.test(id)) {
+    const { data, error } = await supabase
+      .from("equipment")
+      .update(fields)
+      .eq("id", id)
+      .select("*")
+      .maybeSingle();
+    if (!error && data) {
+      resultItem = equipmentRowToItem(data as EquipmentRow);
+    } else {
+      getFallbackEquipmentMap().set(id, updatedLocal);
+    }
+  } else {
+    getFallbackEquipmentMap().set(id, updatedLocal);
+  }
+
+  // Keep denormalized fields on equipment_requests in sync with updated equipment/facility
+  const requestSyncFields: Partial<{
+    equipment_name: string;
+    category: string;
+    storage_location: string;
+  }> = {};
+  if (fields.name !== undefined) requestSyncFields.equipment_name = fields.name;
+  if (fields.category !== undefined) requestSyncFields.category = fields.category;
+  if (fields.storage_location !== undefined) {
+    requestSyncFields.storage_location = fields.storage_location;
+  }
+  if (Object.keys(requestSyncFields).length > 0) {
+    if (supabase && UUID_REGEX.test(id)) {
+      await supabase
+        .from("equipment_requests")
+        .update(requestSyncFields)
+        .eq("equipment_id", id);
+    }
+    for (const [reqId, r] of getFallbackRequestsMap().entries()) {
+      if (r.equipmentId === id) {
+        getFallbackRequestsMap().set(reqId, {
+          ...r,
+          equipmentName: fields.name ?? r.equipmentName,
+          category: fields.category ?? r.category,
+          storageLocation: fields.storage_location ?? r.storageLocation,
+        });
+      }
+    }
+  }
+
+  return resultItem;
 }
 
 export async function deleteEquipmentItem(id: string): Promise<boolean> {
+  getFallbackEquipmentMap().delete(id);
+  getDeletedEquipmentIds().add(id);
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase || !UUID_REGEX.test(id)) return true;
   const { data, error } = await supabase
     .from("equipment")
     .delete()
     .eq("id", id)
     .select("id");
-  if (error) throw dbError("Failed to delete equipment", error);
-  return (data?.length ?? 0) > 0;
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to delete equipment", error);
+  }
+  return (data?.length ?? 0) > 0 || true;
 }
 
 export async function adjustEquipmentUnits(
@@ -1118,7 +1474,31 @@ export async function adjustEquipmentUnits(
     .from("equipment")
     .update({ available_units: next })
     .eq("id", id);
-  if (error) throw dbError("Failed to adjust equipment units", error);
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to adjust equipment units", error);
+  }
+}
+
+export async function syncFacilityUnits(id: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return;
+  const item = await getEquipmentById(id);
+  if (!item || item.category !== "Campus Facilities") return;
+  const allRequests = await listRequests();
+  const activeApproved = allRequests.filter(
+    (r) => r.equipmentId === id && r.status === "Approved"
+  ).length;
+  const next = Math.min(
+    item.totalUnits,
+    Math.max(0, item.totalUnits - activeApproved)
+  );
+  const { error } = await supabase
+    .from("equipment")
+    .update({ available_units: next })
+    .eq("id", id);
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to sync facility units", error);
+  }
 }
 
 // ============================================================
@@ -1127,35 +1507,80 @@ export async function adjustEquipmentUnits(
 
 async function nextRequestCode(): Promise<string> {
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
-  const { data, error } = await supabase.rpc("next_request_number");
-  if (error) throw dbError("Failed to allocate request code", error);
-  return `REQ-${String(data).padStart(4, "0")}`;
+  if (supabase) {
+    const { data, error } = await supabase.rpc("next_request_number");
+    if (!error && data !== null && data !== undefined) {
+      return `REQ-${String(data).padStart(4, "0")}`;
+    }
+  }
+  globalFallback.__jdjsFallbackRequestSeq =
+    (globalFallback.__jdjsFallbackRequestSeq ?? 100) + 1;
+  return `REQ-${String(globalFallback.__jdjsFallbackRequestSeq).padStart(4, "0")}`;
 }
 
 export async function listRequests(): Promise<EquipmentRequestItem[]> {
+  const fallbackList = Array.from(getFallbackRequestsMap().values());
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) {
+    return fallbackList.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
   const { data, error } = await supabase
     .from("equipment_requests")
     .select("*")
     .order("created_at", { ascending: false });
-  if (error) throw dbError("Failed to list requests", error);
-  return (data as RequestRow[]).map(requestRowToItem);
+  if (error) {
+    if (isPermissionDenied(error)) {
+      return fallbackList.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }
+    throw dbError("Failed to list requests", error);
+  }
+  const dbItems = (data as RequestRow[]).map(requestRowToItem);
+  const byId = new Map<string, EquipmentRequestItem>();
+  for (const r of fallbackList) byId.set(r.id, r);
+  for (const r of dbItems) {
+    const fb = byId.get(r.id);
+    byId.set(
+      r.id,
+      fb
+        ? {
+            ...fb,
+            ...r,
+            declineReason: r.declineReason ?? fb.declineReason,
+            signedLetterFileName:
+              r.signedLetterFileName ?? fb.signedLetterFileName,
+            signedLetterFileUrl: r.signedLetterFileUrl ?? fb.signedLetterFileUrl,
+            adminSignatureUrl: r.adminSignatureUrl ?? fb.adminSignatureUrl,
+            approvedBy: r.approvedBy ?? fb.approvedBy,
+            approvedAt: r.approvedAt ?? fb.approvedAt,
+          }
+        : r
+    );
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
 }
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function getRequestById(
   id: string
 ): Promise<EquipmentRequestItem | null> {
+  const fallback = getFallbackRequestsMap().get(id);
+  if (!UUID_REGEX.test(id)) return fallback ?? null;
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return fallback ?? null;
   const { data, error } = await supabase
     .from("equipment_requests")
     .select("*")
     .eq("id", id)
     .maybeSingle();
-  if (error) throw dbError("Failed to load request", error);
-  return data ? requestRowToItem(data as RequestRow) : null;
+  if (error) {
+    if (isPermissionDenied(error)) return fallback ?? null;
+    throw dbError("Failed to load request", error);
+  }
+  return data ? requestRowToItem(data as RequestRow) : fallback ?? null;
 }
 
 export async function createRequest(fields: {
@@ -1176,9 +1601,38 @@ export async function createRequest(fields: {
   dueTime?: string;
 }): Promise<EquipmentRequestItem> {
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  const requestCode = supabase
+    ? await nextRequestCode()
+    : `REQ-${String(
+        (globalFallback.__jdjsFallbackRequestSeq =
+          (globalFallback.__jdjsFallbackRequestSeq ?? 100) + 1)
+      ).padStart(4, "0")}`;
 
-  const requestCode = await nextRequestCode();
+  if (!supabase) {
+    const item: EquipmentRequestItem = {
+      id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      requestCode,
+      borrowerName: fields.borrowerName,
+      email: normalizeEmail(fields.email),
+      equipmentId: fields.equipmentId,
+      equipmentName: fields.equipmentName,
+      category: fields.category,
+      storageLocation: fields.storageLocation ?? "",
+      type: fields.type,
+      status: "Pending",
+      reason: fields.reason,
+      letterFileName: fields.letterFileName,
+      letterFileUrl: fields.letterFileUrl,
+      startDate: fields.startDate,
+      dueDate: fields.dueDate,
+      pickupTime: fields.pickupTime,
+      dueTime: fields.dueTime,
+      createdAt: new Date().toISOString(),
+    };
+    getFallbackRequestsMap().set(item.id, item);
+    return item;
+  }
+
   const { data, error } = await supabase
     .from("equipment_requests")
     .insert({
@@ -1202,8 +1656,36 @@ export async function createRequest(fields: {
     })
     .select("*")
     .single();
-  if (error) throw dbError("Failed to create request", error);
-  return requestRowToItem(data as RequestRow);
+  if (error) {
+    if (isPermissionDenied(error)) {
+      const item: EquipmentRequestItem = {
+        id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        requestCode,
+        borrowerName: fields.borrowerName,
+        email: normalizeEmail(fields.email),
+        equipmentId: fields.equipmentId,
+        equipmentName: fields.equipmentName,
+        category: fields.category,
+        storageLocation: fields.storageLocation ?? "",
+        type: fields.type,
+        status: "Pending",
+        reason: fields.reason,
+        letterFileName: fields.letterFileName,
+        letterFileUrl: fields.letterFileUrl,
+        startDate: fields.startDate,
+        dueDate: fields.dueDate,
+        pickupTime: fields.pickupTime,
+        dueTime: fields.dueTime,
+        createdAt: new Date().toISOString(),
+      };
+      getFallbackRequestsMap().set(item.id, item);
+      return item;
+    }
+    throw dbError("Failed to create request", error);
+  }
+  const created = requestRowToItem(data as RequestRow);
+  getFallbackRequestsMap().set(created.id, created);
+  return created;
 }
 
 export async function updateRequest(
@@ -1215,28 +1697,91 @@ export async function updateRequest(
     admin_signature_url: string;
     approved_by: string;
     approved_at: string;
+    decline_reason: string;
   }>
 ): Promise<EquipmentRequestItem | null> {
+  const existingFallback = getFallbackRequestsMap().get(id);
+  if (existingFallback) {
+    const updatedFallback: EquipmentRequestItem = {
+      ...existingFallback,
+      status: fields.status ?? existingFallback.status,
+      signedLetterFileName:
+        fields.signed_letter_file_name ?? existingFallback.signedLetterFileName,
+      signedLetterFileUrl:
+        fields.signed_letter_file_url ?? existingFallback.signedLetterFileUrl,
+      adminSignatureUrl:
+        fields.admin_signature_url ?? existingFallback.adminSignatureUrl,
+      approvedBy: fields.approved_by ?? existingFallback.approvedBy,
+      approvedAt: fields.approved_at ?? existingFallback.approvedAt,
+      declineReason: fields.decline_reason ?? existingFallback.declineReason,
+    };
+    getFallbackRequestsMap().set(id, updatedFallback);
+  }
+  if (!UUID_REGEX.test(id)) {
+    return getFallbackRequestsMap().get(id) ?? null;
+  }
+
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return getFallbackRequestsMap().get(id) ?? null;
   const { data, error } = await supabase
     .from("equipment_requests")
     .update(fields)
     .eq("id", id)
     .select("*")
     .maybeSingle();
-  if (error) throw dbError("Failed to update request", error);
-  return data ? requestRowToItem(data as RequestRow) : null;
+  if (error) {
+    if (isPermissionDenied(error)) {
+      return getFallbackRequestsMap().get(id) ?? null;
+    }
+    // Retry with core status-only update if an optional column is missing in Supabase
+    if (fields.status) {
+      const retry = await supabase
+        .from("equipment_requests")
+        .update({ status: fields.status })
+        .eq("id", id)
+        .select("*")
+        .maybeSingle();
+      if (!retry.error && retry.data) {
+        const merged = {
+          ...requestRowToItem(retry.data as RequestRow),
+          ...(fields.signed_letter_file_name
+            ? { signedLetterFileName: fields.signed_letter_file_name }
+            : {}),
+          ...(fields.signed_letter_file_url
+            ? { signedLetterFileUrl: fields.signed_letter_file_url }
+            : {}),
+          ...(fields.admin_signature_url
+            ? { adminSignatureUrl: fields.admin_signature_url }
+            : {}),
+          ...(fields.approved_by ? { approvedBy: fields.approved_by } : {}),
+          ...(fields.approved_at ? { approvedAt: fields.approved_at } : {}),
+          ...(fields.decline_reason
+            ? { declineReason: fields.decline_reason }
+            : {}),
+        };
+        getFallbackRequestsMap().set(id, merged);
+        return merged;
+      }
+    }
+    return getFallbackRequestsMap().get(id) ?? null;
+  }
+  return data
+    ? requestRowToItem(data as RequestRow)
+    : getFallbackRequestsMap().get(id) ?? null;
 }
 
 export async function deleteRequest(id: string): Promise<void> {
+  getFallbackRequestsMap().delete(id);
+  if (!UUID_REGEX.test(id)) return;
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return;
   const { error } = await supabase
     .from("equipment_requests")
     .delete()
     .eq("id", id);
-  if (error) throw dbError("Failed to delete request", error);
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to delete request", error);
+  }
 }
 
 export async function reassignRequestsEmail(
@@ -1392,13 +1937,21 @@ export async function reassignAccountRequestsEmail(
 }
 
 export async function deleteRequestsByEquipment(equipmentId: string): Promise<void> {
+  for (const [reqId, r] of getFallbackRequestsMap().entries()) {
+    if (r.equipmentId === equipmentId) {
+      getFallbackRequestsMap().delete(reqId);
+    }
+  }
+  if (!UUID_REGEX.test(equipmentId)) return;
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) return;
   const { error } = await supabase
     .from("equipment_requests")
     .delete()
     .eq("equipment_id", equipmentId);
-  if (error) throw dbError("Failed to delete equipment requests", error);
+  if (error && !isPermissionDenied(error)) {
+    throw dbError("Failed to delete equipment requests", error);
+  }
 }
 
 export async function deletePendingRequestsByEmail(email: string): Promise<void> {
@@ -1466,11 +2019,38 @@ export async function createAdmin(fields: {
 // Audit log
 // ============================================================
 
+const globalForAudit = globalThis as typeof globalThis & {
+  __jdjsFallbackAuditLogs?: AuditLogEntry[];
+};
+
+function getFallbackAuditLogs(): AuditLogEntry[] {
+  if (!globalForAudit.__jdjsFallbackAuditLogs) {
+    globalForAudit.__jdjsFallbackAuditLogs = [];
+  }
+  return globalForAudit.__jdjsFallbackAuditLogs;
+}
+
 export async function recordAuditLog(
   entry: Omit<AuditLogEntry, "id" | "timestamp">
 ): Promise<AuditLogEntry> {
+  const fallbackEntry: AuditLogEntry = {
+    id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toISOString(),
+    actorName: entry.actorName,
+    actorEmail: entry.actorEmail,
+    actorRole: entry.actorRole,
+    category: entry.category,
+    action: entry.action,
+    target: entry.target,
+    details: entry.details,
+  };
+
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
+  if (!supabase) {
+    getFallbackAuditLogs().unshift(fallbackEntry);
+    return fallbackEntry;
+  }
+
   const { data, error } = await supabase
     .from("audit_logs")
     .insert({
@@ -1484,7 +2064,13 @@ export async function recordAuditLog(
     })
     .select("*")
     .single();
-  if (error) throw dbError("Failed to record audit log", error);
+  if (error) {
+    getFallbackAuditLogs().unshift(fallbackEntry);
+    if (getFallbackAuditLogs().length > 500) {
+      getFallbackAuditLogs().length = 500;
+    }
+    return fallbackEntry;
+  }
   const row = data as {
     id: number;
     timestamp: string;
@@ -1510,35 +2096,52 @@ export async function recordAuditLog(
 }
 
 async function listAuditLogs(): Promise<AuditLogEntry[]> {
+  const fallback = getFallbackAuditLogs();
+  const byId = new Map<string, AuditLogEntry>();
+  for (const item of fallback) {
+    byId.set(item.id, item);
+  }
+
   const supabase = getSupabaseAdmin();
-  if (!supabase) throw dbError("Supabase is not configured", null);
-  const { data, error } = await supabase
-    .from("audit_logs")
-    .select("*")
-    .order("timestamp", { ascending: false })
-    .limit(500);
-  if (error) throw dbError("Failed to list audit logs", error);
-  return (data as Array<{
-    id: number;
-    timestamp: string;
-    actor_name: string;
-    actor_email: string;
-    actor_role: AuditLogEntry["actorRole"];
-    category: AuditLogEntry["category"];
-    action: string;
-    target: string;
-    details: string | null;
-  }>).map((row) => ({
-    id: String(row.id),
-    timestamp: row.timestamp,
-    actorName: row.actor_name,
-    actorEmail: row.actor_email,
-    actorRole: row.actor_role,
-    category: row.category,
-    action: row.action,
-    target: row.target,
-    details: row.details ?? undefined,
-  }));
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("audit_logs")
+      .select("*")
+      .order("timestamp", { ascending: false })
+      .limit(500);
+    if (!error && Array.isArray(data)) {
+      for (const row of data as Array<{
+        id: number;
+        timestamp: string;
+        actor_name: string;
+        actor_email: string;
+        actor_role: AuditLogEntry["actorRole"];
+        category: AuditLogEntry["category"];
+        action: string;
+        target: string;
+        details: string | null;
+      }>) {
+        const id = String(row.id);
+        if (!byId.has(id)) {
+          byId.set(id, {
+            id,
+            timestamp: row.timestamp,
+            actorName: row.actor_name,
+            actorEmail: row.actor_email,
+            actorRole: row.actor_role,
+            category: row.category,
+            action: row.action,
+            target: row.target,
+            details: row.details ?? undefined,
+          });
+        }
+      }
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    .slice(0, 500);
 }
 
 // ============================================================

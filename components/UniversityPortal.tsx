@@ -20,7 +20,10 @@ import {
   isClientRateLimited,
   sendIdempotent,
 } from "@/lib/idempotent-fetch";
-import { getEquipmentPhotoUrl } from "@/lib/equipment-photos";
+import {
+  getEquipmentPhotoUrl,
+  parseEquipmentNumericId,
+} from "@/lib/equipment-photos";
 import {
   getTodayIsoLocal,
   validateBirthdate,
@@ -60,6 +63,7 @@ type PortalView =
   | "browse"
   | "facilities"
   | "requests"
+  | "returned"
   | "profile"
   | "borrow-form"
   | "reserve-form"
@@ -146,9 +150,10 @@ export default function UniversityPortal({
   onAccountDeactivated,
 }: UniversityPortalProps) {
   const isProfileComplete = student.profileCompleted !== false;
+  const isEmailVerified = student.idVerified !== false;
 
   const [view, setView] = useState<PortalView>(
-    isProfileComplete ? "dashboard" : "profile"
+    isProfileComplete ? "dashboard" : isEmailVerified ? "dashboard" : "profile"
   );
   const [profileTab, setProfileTab] = useState<"overview" | "settings">(
     isProfileComplete ? "overview" : "settings"
@@ -170,6 +175,17 @@ export default function UniversityPortal({
       }
     }
   );
+  const [seenReturnedIds, setSeenReturnedIds] = useState<Set<string>>(() => {
+    if (typeof window === "undefined") return new Set();
+    try {
+      const raw = window.localStorage.getItem(
+        `jdjs_seen_returned_${student.email}`
+      );
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
   const [pendingNavAction, setPendingNavAction] = useState<
     | {
         kind: "view";
@@ -206,6 +222,29 @@ export default function UniversityPortal({
     });
   }
 
+  function markReturnedSeen(list: EquipmentRequestItem[]) {
+    setSeenReturnedIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const r of list) {
+        if (r.status === "Returned" && !next.has(r.id)) {
+          next.add(r.id);
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      try {
+        window.localStorage.setItem(
+          `jdjs_seen_returned_${student.email}`,
+          JSON.stringify(Array.from(next))
+        );
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }
+
   function executeNavAction(
     action:
       | {
@@ -222,6 +261,8 @@ export default function UniversityPortal({
       setView(previous);
       if (previous === "requests") {
         markRequestUpdatesSeen(requests);
+      } else if (previous === "returned") {
+        markReturnedSeen(requests);
       }
       setToast(null);
       return;
@@ -233,6 +274,8 @@ export default function UniversityPortal({
     setView(action.target);
     if (action.target === "requests") {
       markRequestUpdatesSeen(requests);
+    } else if (action.target === "returned") {
+      markReturnedSeen(requests);
     }
     if (action.nextProfileTab) {
       setProfileTab(action.nextProfileTab);
@@ -333,6 +376,7 @@ export default function UniversityPortal({
   // Borrow / Reserve Form state
   const [formCategory, setFormCategory] = useState("");
   const [formEquipmentId, setFormEquipmentId] = useState("");
+  const [formReason, setFormReason] = useState("");
   const [letterFileName, setLetterFileName] = useState("");
   const [letterFileUrl, setLetterFileUrl] = useState("");
   const [borrowDate, setBorrowDate] = useState(getTodayIso());
@@ -462,6 +506,26 @@ export default function UniversityPortal({
   const [isCancellingAccountReq, setIsCancellingAccountReq] = useState(false);
   const deactivateKeyRef = useRef<string | null>(null);
 
+  const isProfileDirtyRef = useRef(isProfileDirty);
+  const studentRef = useRef(student);
+  const onProfileUpdateRef = useRef(onProfileUpdate);
+  const onAccountDeactivatedRef = useRef(onAccountDeactivated);
+  const onSignOutRef = useRef(onSignOut);
+
+  useEffect(() => {
+    isProfileDirtyRef.current = isProfileDirty;
+    studentRef.current = student;
+    onProfileUpdateRef.current = onProfileUpdate;
+    onAccountDeactivatedRef.current = onAccountDeactivated;
+    onSignOutRef.current = onSignOut;
+  }, [
+    isProfileDirty,
+    student,
+    onProfileUpdate,
+    onAccountDeactivated,
+    onSignOut,
+  ]);
+
   // Client-side spam / rate-limit guard
   const actionTimestampsRef = useRef<number[]>([]);
   const actionCooldownUntilRef = useRef<number>(0);
@@ -479,6 +543,51 @@ export default function UniversityPortal({
 
   useEffect(() => {
     let cancelled = false;
+
+    function handleSyncedAccountPayload(accData: {
+      accountRequest?: AccountActionRequest | null;
+      accountStatus?: "active" | "deactivated" | "deleted";
+      student?: StudentProfile | null;
+    }) {
+      if (cancelled) return false;
+      if (accData.accountStatus === "deactivated") {
+        const notify = onAccountDeactivatedRef.current;
+        if (notify) {
+          notify("Your account has been deactivated by an administrator.");
+        } else {
+          onSignOutRef.current();
+        }
+        return true;
+      }
+      if (accData.accountStatus === "deleted") {
+        const notify = onAccountDeactivatedRef.current;
+        if (notify) {
+          notify("Your account deletion request was approved and your account has been closed.");
+        } else {
+          onSignOutRef.current();
+        }
+        return true;
+      }
+      if (accData.accountRequest !== undefined) {
+        setAccountRequest(accData.accountRequest);
+      }
+      if (accData.student && !isProfileDirtyRef.current) {
+        const prev = studentRef.current;
+        const next = accData.student;
+        if (
+          prev.memberRole !== next.memberRole ||
+          prev.fullName !== next.fullName ||
+          prev.course !== next.course ||
+          prev.memberId !== next.memberId ||
+          prev.idVerified !== next.idVerified ||
+          prev.profileCompleted !== next.profileCompleted ||
+          prev.avatarUrl !== next.avatarUrl
+        ) {
+          onProfileUpdateRef.current?.(next);
+        }
+      }
+      return false;
+    }
 
     async function loadData() {
       try {
@@ -505,6 +614,8 @@ export default function UniversityPortal({
         const accData = accRes.ok
           ? ((await accRes.json()) as {
               accountRequest?: AccountActionRequest | null;
+              accountStatus?: "active" | "deactivated" | "deleted";
+              student?: StudentProfile | null;
             })
           : { accountRequest: null };
         const catData = catRes.ok
@@ -557,6 +668,7 @@ export default function UniversityPortal({
         }
 
         if (!cancelled) {
+          if (handleSyncedAccountPayload(accData)) return;
           const loadedEq = data.equipment ?? [];
           setEquipment(loadedEq);
           setRequests(data.requests ?? []);
@@ -571,9 +683,6 @@ export default function UniversityPortal({
           }
           if (data.facilityBookings) {
             setFacilityBookings(data.facilityBookings);
-          }
-          if (accData.accountRequest !== undefined) {
-            setAccountRequest(accData.accountRequest);
           }
           if (loadedEq.length > 0) {
             setFormCategory((prev) => prev || loadedEq[0].category);
@@ -608,6 +717,14 @@ export default function UniversityPortal({
           ),
         ]);
         if (cancelled) return;
+        if (accRes.ok) {
+          const accData = (await accRes.json()) as {
+            accountRequest?: AccountActionRequest | null;
+            accountStatus?: "active" | "deactivated" | "deleted";
+            student?: StudentProfile | null;
+          };
+          if (handleSyncedAccountPayload(accData)) return;
+        }
         if (res.ok) {
           const data = (await res.json()) as {
             equipment?: EquipmentItem[];
@@ -625,14 +742,6 @@ export default function UniversityPortal({
           }
           if (data.facilityBookings) {
             setFacilityBookings(data.facilityBookings);
-          }
-        }
-        if (accRes.ok) {
-          const accData = (await accRes.json()) as {
-            accountRequest?: AccountActionRequest | null;
-          };
-          if (accData.accountRequest !== undefined) {
-            setAccountRequest(accData.accountRequest);
           }
         }
       } catch {
@@ -719,13 +828,23 @@ export default function UniversityPortal({
     [requests]
   );
 
+  const returnedRequests = useMemo(
+    () => requests.filter((r) => r.status === "Returned"),
+    [requests]
+  );
+
   const isAccountLocked = accountRequest?.status === "Pending";
   const activeOrPendingCount = pendingRequests.length + borrowedRequests.length;
 
   useEffect(() => {
-    if (toast && toastRef.current) {
+    if (!toast) return;
+    if (toastRef.current) {
       toastRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
     }
+    const timer = setTimeout(() => {
+      setToast(null);
+    }, 4000);
+    return () => clearTimeout(timer);
   }, [toast]);
 
   const notificationItems = useMemo(() => {
@@ -738,9 +857,12 @@ export default function UniversityPortal({
           : req.type === "Request"
           ? `Facility Request · ${req.equipmentName}`
           : `Borrow Request · ${req.equipmentName}`,
-      description: `${req.category} · ${req.storageLocation}${
-        req.reason ? ` — "${req.reason}"` : ""
-      }`,
+      description:
+        req.status === "Declined" && req.declineReason
+          ? `${req.category} · ${req.storageLocation} — Declined reason: "${req.declineReason}"`
+          : `${req.category} · ${req.storageLocation}${
+              req.reason ? ` — "${req.reason}"` : ""
+            }`,
       meta: `${req.requestCode} · ${req.startDate}${
         req.pickupTime ? ` at ${req.pickupTime}` : ""
       } → ${req.dueDate}${req.dueTime ? ` at ${req.dueTime}` : ""}`,
@@ -768,8 +890,9 @@ export default function UniversityPortal({
         id: "sys-welcome",
         kind: "System" as const,
         title: "Welcome to JDJS Equipment Portal",
-        description:
-          "Browse 60 items & venues across Science Lab, Sports Room, Media Studio, DRRM, Maintenance Room, and Campus Facilities.",
+        description: `Browse ${
+          equipment.length || 57
+        } items & venues across Science Lab, Sports Room, Media Studio, DRRM, Maintenance Room, and Campus Facilities.`,
         meta: "System Notice · All endpoints idempotent",
         status: "Info",
         targetView: "browse" as PortalView,
@@ -777,7 +900,13 @@ export default function UniversityPortal({
     ];
 
     return [...requestNotifs, ...systemNotifs];
-  }, [requests, isProfileComplete, student.memberRole, student.memberId]);
+  }, [
+    requests,
+    equipment.length,
+    isProfileComplete,
+    student.memberRole,
+    student.memberId,
+  ]);
 
   const unreadCount = useMemo(
     () => notificationItems.filter((n) => !readIds.has(n.id)).length,
@@ -834,10 +963,16 @@ export default function UniversityPortal({
       });
       return;
     }
-    if (preselected?.condition === "Under Maintenance") {
+    if (
+      preselected?.condition === "Under Maintenance" ||
+      preselected?.condition === "Needs Repair"
+    ) {
       setToast({
         type: "error",
-        text: `${preselected.name} is currently under maintenance and cannot be requested.`,
+        text:
+          preselected.condition === "Needs Repair"
+            ? `${preselected.name} is currently marked Needs Repair and cannot be requested.`
+            : `${preselected.name} is currently under maintenance and cannot be requested.`,
       });
       return;
     }
@@ -849,6 +984,7 @@ export default function UniversityPortal({
       setFormEquipmentId(item.id);
     }
     const chosenDate = preselectedDate || getTodayIso();
+    setFormReason("");
     setLetterFileName("");
     setLetterFileUrl("");
     setBorrowDate(chosenDate);
@@ -945,14 +1081,13 @@ export default function UniversityPortal({
           borrowerName: student.fullName,
           equipmentId: selectedFormItem.id,
           type,
+          reason: formReason.trim() || undefined,
           letterFileName,
           letterFileUrl,
           startDate: borrowDate,
           dueDate,
-          pickupTime:
-            type === "Reserve" || type === "Request" ? pickupTime : undefined,
-          dueTime:
-            type === "Reserve" || type === "Request" ? dueTime : undefined,
+          pickupTime: pickupTime || undefined,
+          dueTime: dueTime || undefined,
         },
         requestKeyRef.current
       );
@@ -1322,7 +1457,6 @@ export default function UniversityPortal({
       const res = await sendIdempotent<{
         message?: string;
         error?: string;
-        demoResetCode?: string;
       }>(
         "/api/auth/forgot-password",
         "POST",
@@ -1724,10 +1858,12 @@ export default function UniversityPortal({
       ? "Campus Facilities"
       : view === "requests"
       ? "My Requests"
+      : view === "returned"
+      ? "My Returned"
       : "Profile";
 
   return (
-    <div className="fixed inset-0 z-20 flex h-screen w-full overflow-hidden bg-[#f4f6fa] text-slate-900">
+    <div className="fixed inset-0 z-20 flex h-screen w-full overflow-hidden bg-white text-slate-900">
       {/* Mobile Sidebar Backdrop */}
       {mobileMenuOpen && (
         <div
@@ -1764,7 +1900,17 @@ export default function UniversityPortal({
           </div>
 
           {/* Member Identity Block */}
-          <div className="border-b border-white/8 px-5 py-4">
+          <button
+            type="button"
+            onClick={() => {
+              setProfileTab("overview");
+              navigateToView("profile");
+            }}
+            disabled={!isEmailVerified}
+            aria-disabled={!isEmailVerified}
+            title={!isEmailVerified ? "Verify your email to access profile" : undefined}
+            className="border-b border-white/8 px-5 py-4 text-left transition disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+          >
             <p className="text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
               Member
             </p>
@@ -1774,7 +1920,7 @@ export default function UniversityPortal({
             <p className="mt-0.5 text-xs font-medium text-[#dca03a]">
               {activeMemberLabel}
             </p>
-          </div>
+          </button>
 
           <nav aria-label="Portal navigation" className="mt-4 space-y-1.5 px-3">
             {(
@@ -1783,6 +1929,8 @@ export default function UniversityPortal({
                 { id: "browse", label: "Browse Equipment" },
                 { id: "facilities", label: "Campus Facilities" },
                 { id: "requests", label: "My Requests" },
+                { id: "returned", label: "My Returned" },
+                { id: "profile", label: "My Profile" },
               ] as const
             ).map((item) => {
               const isActive =
@@ -1791,7 +1939,12 @@ export default function UniversityPortal({
                   (view === "borrow-form" || view === "reserve-form")) ||
                 (item.id === "facilities" && view === "facility-form");
               const badgeCount =
-                item.id === "requests" ? pendingRequests.length : 0;
+                item.id === "requests"
+                  ? pendingRequests.length
+                  : item.id === "returned"
+                  ? returnedRequests.filter((r) => !seenReturnedIds.has(r.id))
+                      .length
+                  : 0;
               const hasUnseenApproved =
                 item.id === "requests" &&
                 requests.some(
@@ -1801,18 +1954,35 @@ export default function UniversityPortal({
                       `${r.id}:${r.status}:${r.signedLetterFileUrl ? "signed" : ""}`
                     )
                 );
+              const isDashboard = item.id === "dashboard";
+              const isProfileNav = item.id === "profile";
+              const isClickable = isEmailVerified || isProfileComplete;
+              const isNavDisabled = isProfileNav
+                ? false
+                : isDashboard
+                ? !isClickable
+                : !isProfileComplete;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  disabled={!isProfileComplete}
-                  aria-disabled={!isProfileComplete}
+                  disabled={isNavDisabled}
+                  aria-disabled={isNavDisabled}
                   title={
-                    !isProfileComplete
-                      ? "Complete your profile first to unlock navigation"
+                    isNavDisabled
+                      ? isDashboard
+                        ? "Verify your email to access dashboard"
+                        : "Complete your profile first to unlock navigation"
                       : undefined
                   }
-                  onClick={() => navigateToView(item.id)}
+                  onClick={() =>
+                    isProfileNav
+                      ? navigateToView(
+                          "profile",
+                          isProfileComplete ? "overview" : "settings"
+                        )
+                      : navigateToView(item.id)
+                  }
                   className={`flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-sm transition disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-300 ${
                     isActive
                       ? "cursor-pointer bg-[#dca03a] font-bold text-[#141926] shadow-md shadow-[#dca03a]/20"
@@ -1824,7 +1994,7 @@ export default function UniversityPortal({
                     {hasUnseenApproved && (
                       <span
                         title="You have an approved request update"
-                        className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-[#111c2d]"
+                        className="inline-block h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[#111c2d]"
                       />
                     )}
                   </span>
@@ -1845,37 +2015,8 @@ export default function UniversityPortal({
           </nav>
         </div>
 
-        {/* Bottom Log Out Button & Avatar */}
-        <div className="space-y-3 p-4">
-          <button
-            type="button"
-            onClick={() => {
-              setProfileTab("overview");
-              navigateToView("profile");
-            }}
-            className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-white/10 bg-[#18263c] p-3 text-left transition hover:border-[#dca03a]/60 hover:bg-[#1e304c]"
-          >
-            {avatarUrl ? (
-              <img
-                src={avatarUrl}
-                alt={student.fullName}
-                className="h-9 w-9 shrink-0 rounded-lg object-cover"
-              />
-            ) : (
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#dca03a] text-xs font-bold text-[#141926]">
-                {getInitials(student.fullName)}
-              </div>
-            )}
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-semibold text-white">
-                {student.fullName}
-              </p>
-              <p className="truncate text-[11px] text-[#dca03a]">
-                {activeMemberLabel}
-              </p>
-            </div>
-          </button>
-
+        {/* Bottom Log Out Button */}
+        <div className="p-4">
           <button
             type="button"
             onClick={() => setLogoutConfirmOpen(true)}
@@ -1887,19 +2028,7 @@ export default function UniversityPortal({
       </aside>
 
       {/* Main Content */}
-      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0d111c]">
-        {/* Full-bleed Campus Backdrop matching Login / Sign Up landing page */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          <Image
-            src="/images/jdjs-campus.jpg"
-            alt="JDJS University Campus Entrance"
-            fill
-            sizes="100vw"
-            className="scale-105 object-cover object-center blur-[3px] brightness-75"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-[#0b101d]/55 via-[#0b101d]/45 to-[#0b101d]/75" />
-        </div>
-
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
         {/* Top Bar */}
         <header className="relative z-20 flex shrink-0 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md sm:px-7">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -2022,7 +2151,9 @@ export default function UniversityPortal({
                       setProfileMenuOpen(false);
                       navigateToView("profile", "overview");
                     }}
-                    className="flex w-full cursor-pointer items-center px-4 py-2 text-left text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                    disabled={!isEmailVerified}
+                    aria-disabled={!isEmailVerified}
+                    className="flex w-full cursor-pointer items-center px-4 py-2 text-left text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
                   >
                     My Profile
                   </button>
@@ -2054,7 +2185,7 @@ export default function UniversityPortal({
         </header>
 
         {/* Scrollable Workspace */}
-        <main className="relative z-10 flex-1 overflow-y-auto scroll-smooth p-4 sm:p-7">
+        <main className="relative z-10 flex-1 overflow-y-auto scroll-smooth bg-white p-4 sm:p-7">
           {isAccountLocked && accountRequest && (
             <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 shadow-xs">
               <span>
@@ -2256,8 +2387,11 @@ export default function UniversityPortal({
                             .map((item) => {
                               const isMaintenance =
                                 item.condition === "Under Maintenance";
+                              const isRepair =
+                                item.condition === "Needs Repair";
                               const isDisabled =
                                 isMaintenance ||
+                                isRepair ||
                                 item.availableUnits <= 0 ||
                                 isAccountLocked;
                               return (
@@ -2308,6 +2442,14 @@ export default function UniversityPortal({
                                     <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
                                       Under Maintenance
                                     </span>
+                                  ) : isRepair ? (
+                                    <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
+                                      Needs Repair
+                                    </span>
+                                  ) : item.availableUnits <= 0 ? (
+                                    <span className="rounded-full bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700">
+                                      0 available
+                                    </span>
                                   ) : (
                                     <span className="text-emerald-600">
                                       {item.availableUnits}
@@ -2335,7 +2477,7 @@ export default function UniversityPortal({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setView("requests")}
+                        onClick={() => navigateToView("requests")}
                         className="cursor-pointer text-xs font-semibold text-[#b57917] hover:underline"
                       >
                         View All
@@ -2368,10 +2510,18 @@ export default function UniversityPortal({
                               const matched = equipment.find(
                                 (e) => e.id === req.equipmentId
                               );
-                              const parsedNumericId =
-                                matched?.numericId ??
-                                (Number(req.equipmentId.replace(/\D/g, "")) ||
-                                  undefined);
+                              const parsedNumericId = parseEquipmentNumericId(
+                                req.equipmentId,
+                                matched?.numericId
+                              );
+                              const statusBadge =
+                                req.status === "Approved"
+                                  ? "bg-emerald-50 text-emerald-700"
+                                  : req.status === "Returned"
+                                  ? "bg-sky-50 text-sky-700"
+                                  : req.status === "Declined"
+                                  ? "bg-rose-50 text-rose-700"
+                                  : "bg-[#fef7e6] text-[#b57917]";
                               return (
                                 <tr key={req.id}>
                                   <td className="px-3 py-3 font-semibold text-[#b57917]">
@@ -2399,7 +2549,9 @@ export default function UniversityPortal({
                                     {req.dueDate}
                                   </td>
                                   <td className="px-3 py-3">
-                                    <span className="inline-flex rounded-full bg-[#fef7e6] px-2.5 py-0.5 text-xs font-semibold text-[#b57917]">
+                                    <span
+                                      className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${statusBadge}`}
+                                    >
                                       {req.status}
                                     </span>
                                   </td>
@@ -2418,7 +2570,7 @@ export default function UniversityPortal({
               {view === "browse" && (
                 <div className="space-y-5">
                   <div className="space-y-3">
-                    <h2 className="text-2xl font-bold text-white">
+                    <h2 className="text-2xl font-bold text-slate-900">
                       Equipment Collection
                     </h2>
                     <input
@@ -2484,12 +2636,12 @@ export default function UniversityPortal({
                     {/* Right Equipment Grid */}
                     <div className="space-y-4 lg:col-span-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-lg font-bold text-white">
+                        <h3 className="text-lg font-bold text-slate-900">
                           {activeCategory === "All"
                             ? "All Equipment"
                             : activeCategory}
                         </h3>
-                        <p className="text-xs font-medium text-slate-200">
+                        <p className="text-xs font-medium text-slate-500">
                           {browseItems.length} item(s)
                           {searchQuery.trim() && (
                             <>
@@ -2498,7 +2650,7 @@ export default function UniversityPortal({
                               <button
                                 type="button"
                                 onClick={() => setSearchQuery("")}
-                                className="ml-2 cursor-pointer font-semibold text-[#f0b84c] hover:underline"
+                                className="ml-2 cursor-pointer font-semibold text-[#b57917] hover:underline"
                               >
                                 Clear
                               </button>
@@ -2516,15 +2668,17 @@ export default function UniversityPortal({
                         {browseItems.map((item) => {
                           const isMaintenance =
                             item.condition === "Under Maintenance";
+                          const isRepair = item.condition === "Needs Repair";
                           const isItemDisabled =
                             isMaintenance ||
+                            isRepair ||
                             item.availableUnits <= 0 ||
                             isAccountLocked;
                           return (
                           <div
                             key={item.id}
                             className={`flex flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs ${
-                              isMaintenance ? "opacity-75" : ""
+                              isMaintenance || isRepair ? "opacity-75" : ""
                             }`}
                           >
                             <div>
@@ -2538,6 +2692,8 @@ export default function UniversityPortal({
                                   className={`absolute top-3 right-3 rounded-full px-2.5 py-0.5 text-[11px] font-semibold shadow-xs ${
                                     isMaintenance
                                       ? "bg-amber-100/95 text-amber-900"
+                                      : isRepair
+                                      ? "bg-rose-100/95 text-rose-800"
                                       : item.availableUnits <= 0
                                       ? "bg-rose-100/95 text-rose-800"
                                       : "bg-emerald-100/95 text-emerald-800"
@@ -2545,6 +2701,8 @@ export default function UniversityPortal({
                                 >
                                   {isMaintenance
                                     ? "Under Maintenance"
+                                    : isRepair
+                                    ? "Needs Repair"
                                     : `${item.availableUnits} available`}
                                 </span>
                               </div>
@@ -2583,7 +2741,11 @@ export default function UniversityPortal({
                                   }
                                   className="cursor-pointer rounded-xl bg-[#dca03a] px-3 py-2 text-xs font-bold text-[#141926] transition hover:bg-[#c78d28] disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                  {isMaintenance ? "Maintenance" : "Borrow"}
+                                  {isMaintenance
+                                    ? "Maintenance"
+                                    : isRepair
+                                    ? "Needs Repair"
+                                    : "Borrow"}
                                 </button>
                                 <button
                                   type="button"
@@ -2593,7 +2755,9 @@ export default function UniversityPortal({
                                   }
                                   className="cursor-pointer rounded-xl border border-[#dca03a]/55 bg-white px-3 py-2 text-xs font-semibold text-[#b57917] transition hover:bg-[#fef7e6] disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                  {isMaintenance ? "Unavailable" : "Reserve"}
+                                  {isMaintenance || isRepair
+                                    ? "Unavailable"
+                                    : "Reserve"}
                                 </button>
                               </div>
                               {isAccountLocked && (
@@ -2617,10 +2781,10 @@ export default function UniversityPortal({
                 <div className="space-y-5">
                   <div className="space-y-3">
                     <div>
-                      <h2 className="text-2xl font-bold text-white">
+                      <h2 className="text-2xl font-bold text-slate-900">
                         Campus Facilities &amp; Venues
                       </h2>
-                      <p className="mt-1 text-xs text-slate-200">
+                      <p className="mt-1 text-xs text-slate-500">
                         Request university spaces and venues for events,
                         activities, and rehearsals.
                       </p>
@@ -2629,7 +2793,7 @@ export default function UniversityPortal({
                       type="search"
                       value={facilitySearch}
                       onChange={(e) => setFacilitySearch(e.target.value)}
-                      placeholder="Search campus field, audio visual room, function hall, dining hall, or dance room..."
+                      placeholder="Search campus field, audio visual room, function hall, dining hall, dance room, or gymnasium..."
                       className="w-full rounded-2xl border border-slate-200 bg-white px-5 py-3.5 text-sm text-slate-800 shadow-sm placeholder:text-slate-400 focus:border-[#dca03a] focus:outline-none focus:ring-2 focus:ring-[#dca03a]/30"
                     />
                   </div>
@@ -2644,13 +2808,19 @@ export default function UniversityPortal({
                       const activeRes = facilityReservations[facility.id];
                       const isMaintenance =
                         facility.condition === "Under Maintenance";
+                      const isRepair = facility.condition === "Needs Repair";
+                      const isManuallyUnavailable =
+                        !activeRes && facility.availableUnits <= 0;
                       const isFacilityBlocked =
-                        isMaintenance || isAccountLocked;
+                        isMaintenance ||
+                        isRepair ||
+                        isManuallyUnavailable ||
+                        isAccountLocked;
                       return (
                         <div
                           key={facility.id}
                           className={`flex flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs ${
-                            isMaintenance ? "opacity-75" : ""
+                            isMaintenance || isRepair ? "opacity-75" : ""
                           }`}
                         >
                           <div>
@@ -2664,6 +2834,8 @@ export default function UniversityPortal({
                                 className={`absolute top-3 right-3 rounded-full px-2.5 py-0.5 text-[11px] font-semibold shadow-xs ${
                                   isMaintenance
                                     ? "bg-amber-100/95 text-amber-900"
+                                    : isRepair
+                                    ? "bg-rose-100/95 text-rose-800"
                                     : activeRes
                                     ? "bg-amber-100/95 text-amber-900"
                                     : facility.availableUnits <= 0
@@ -2673,6 +2845,8 @@ export default function UniversityPortal({
                               >
                                 {isMaintenance
                                   ? "Under Maintenance"
+                                  : isRepair
+                                  ? "Needs Repair"
                                   : activeRes
                                   ? `Reserved until ${activeRes.dueDate}`
                                   : facility.availableUnits <= 0
@@ -2739,8 +2913,12 @@ export default function UniversityPortal({
                             >
                               {isAccountLocked
                                 ? "Paused (Account Request Pending)"
-                                : facility.condition === "Under Maintenance"
+                                : isMaintenance
                                 ? "Under Maintenance"
+                                : isRepair
+                                ? "Needs Repair"
+                                : isManuallyUnavailable
+                                ? "Unavailable"
                                 : activeRes
                                 ? "Request Other Dates"
                                 : "Request"}
@@ -2757,20 +2935,35 @@ export default function UniversityPortal({
                     })}
                   </div>
 
-                  {calendarFacility && (
-                    <FacilityCalendarModal
-                      facility={calendarFacility}
-                      bookings={facilityBookings[calendarFacility.id] ?? []}
-                      isFacilityDisabled={
-                        calendarFacility.condition === "Under Maintenance" ||
-                        isAccountLocked
-                      }
-                      onClose={() => setCalendarFacility(null)}
-                      onRequestFacility={(facility, selectedDate) =>
-                        openRequestForm("facility-form", facility, selectedDate)
-                      }
-                    />
-                  )}
+                  {calendarFacility &&
+                    (() => {
+                      const liveFacility =
+                        equipment.find((e) => e.id === calendarFacility.id) ??
+                        calendarFacility;
+                      const liveActiveRes =
+                        facilityReservations[liveFacility.id];
+                      return (
+                        <FacilityCalendarModal
+                          facility={liveFacility}
+                          bookings={facilityBookings[liveFacility.id] ?? []}
+                          isFacilityDisabled={
+                            liveFacility.condition === "Under Maintenance" ||
+                            liveFacility.condition === "Needs Repair" ||
+                            (!liveActiveRes &&
+                              liveFacility.availableUnits <= 0) ||
+                            isAccountLocked
+                          }
+                          onClose={() => setCalendarFacility(null)}
+                          onRequestFacility={(facility, selectedDate) =>
+                            openRequestForm(
+                              "facility-form",
+                              facility,
+                              selectedDate
+                            )
+                          }
+                        />
+                      );
+                    })()}
                 </div>
               )}
 
@@ -2788,71 +2981,116 @@ export default function UniversityPortal({
                         : "F"}
                     </div>
                     <div>
-                      <h2 className="text-xl font-bold text-white">
+                      <h2 className="text-xl font-bold text-slate-900">
                         {view === "borrow-form"
                           ? "Borrow Equipment"
                           : view === "reserve-form"
                           ? "Reserve Equipment"
                           : "Request Facility"}
                       </h2>
-                      <p className="text-xs text-slate-200">
+                      <p className="text-xs text-slate-500">
                         {view === "facility-form"
                           ? "Review the selected venue, attach your request letter, and set your schedule."
-                          : "Choose a category, select an available school item, and set your schedule."}
+                          : "Review your selected school equipment, set your schedule, and attach your request letter."}
                       </p>
                     </div>
                   </div>
 
+                  {!selectedFormItem ? (
+                    <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-8 text-center shadow-sm">
+                      <p className="text-sm font-semibold text-slate-800">
+                        This item or facility is no longer available in the inventory.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigateToView(
+                            view === "facility-form" ? "facilities" : "browse"
+                          )
+                        }
+                        className="cursor-pointer rounded-xl bg-[#dca03a] px-5 py-2.5 text-xs font-bold text-[#141926] hover:bg-[#c78d28]"
+                      >
+                        Back to{" "}
+                        {view === "facility-form"
+                          ? "Campus Facilities"
+                          : "Browse Equipment"}
+                      </button>
+                    </div>
+                  ) : (
                   <form
                     onSubmit={handleSubmitRequest}
                     className="space-y-4 rounded-2xl border border-slate-200/80 bg-white/95 p-6 shadow-xl backdrop-blur-md"
                   >
+                    {(() => {
+                      const isFacilityForm =
+                        selectedFormItem.category === "Campus Facilities";
+                      const activeRes =
+                        facilityReservations[selectedFormItem.id];
+                      return (
+                        <>
+                          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                            <div>
+                              <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                                {isFacilityForm
+                                  ? "Facility Category"
+                                  : "Equipment Category"}
+                              </span>
+                              <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-700">
+                                {selectedFormItem.category || formCategory}
+                              </div>
+                            </div>
+                            <div>
+                              <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                                {isFacilityForm
+                                  ? "Selected Facility"
+                                  : "Equipment Item"}
+                              </span>
+                              <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-700">
+                                {isFacilityForm
+                                  ? `${selectedFormItem.name} — ${
+                                      activeRes
+                                        ? "Select open dates"
+                                        : "Available"
+                                    }`
+                                  : `${selectedFormItem.name} — ${selectedFormItem.availableUnits} available`}
+                              </div>
+                            </div>
+                          </div>
 
-                    {selectedFormItem && (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                        <div>
-                          <span className="mb-1.5 block text-xs font-semibold text-slate-700">
-                            Equipment Category
-                          </span>
-                          <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-700">
-                            {formCategory}
+                          <div className="flex items-center justify-between gap-3 rounded-xl border border-[#dca03a]/30 bg-[#fef7e6]/50 px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              <img
+                                src={getEquipmentPhotoUrl(selectedFormItem)}
+                                alt={selectedFormItem.name}
+                                className="h-12 w-18 shrink-0 rounded-lg object-cover ring-1 ring-slate-200"
+                              />
+                              <div>
+                                <p className="text-sm font-bold text-slate-900">
+                                  {selectedFormItem.name}
+                                </p>
+                                <p className="text-xs text-slate-500">
+                                  {selectedFormItem.brandModel} ·{" "}
+                                  {selectedFormItem.storageLocation}
+                                </p>
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-full px-3 py-1 text-xs font-semibold ${
+                                isFacilityForm && activeRes
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-emerald-100 text-emerald-700"
+                              }`}
+                            >
+                              {isFacilityForm
+                                ? activeRes
+                                  ? "Other dates open"
+                                  : "Available"
+                                : `${selectedFormItem.availableUnits} available`}
+                            </span>
                           </div>
-                        </div>
-                        <div>
-                          <span className="mb-1.5 block text-xs font-semibold text-slate-700">
-                            Equipment Item
-                          </span>
-                          <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-700">
-                            {selectedFormItem.name} —{" "}
-                            {selectedFormItem.availableUnits} available
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {selectedFormItem && (
-                      <div className="flex items-center justify-between gap-3 rounded-xl border border-[#dca03a]/30 bg-[#fef7e6]/50 px-4 py-3">
-                        <div className="flex items-center gap-3">
-                          <img
-                            src={getEquipmentPhotoUrl(selectedFormItem)}
-                            alt={selectedFormItem.name}
-                            className="h-12 w-18 shrink-0 rounded-lg object-cover ring-1 ring-slate-200"
-                          />
-                          <div>
-                            <p className="text-sm font-bold text-slate-900">
-                              {selectedFormItem.name}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {selectedFormItem.brandModel} ·{" "}
-                              {selectedFormItem.storageLocation}
-                            </p>
-                          </div>
-                        </div>
-                        <span className="shrink-0 rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-700">
-                          {selectedFormItem.availableUnits} available
-                        </span>
-                      </div>
-                    )}
+                        </>
+                      );
+                    })()}
 
                     {view === "facility-form" &&
                       selectedFormItem &&
@@ -2883,95 +3121,59 @@ export default function UniversityPortal({
                         </div>
                       )}
 
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div>
-                        <label
-                          htmlFor="start-date"
-                          className="mb-1.5 block text-xs font-semibold text-slate-700"
-                        >
-                          {view === "borrow-form"
-                            ? "Borrow Date *"
-                            : "Pickup Date *"}
-                        </label>
-                        <input
-                          id="start-date"
-                          type="date"
-                          required
-                          min={getTodayIsoLocal()}
-                          value={borrowDate}
-                          onChange={(e) => {
-                            const nextStart = e.target.value;
-                            const today = getTodayIsoLocal();
-                            if (nextStart && nextStart < today) {
-                              setBorrowDate(today);
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <label
+                            htmlFor="start-date"
+                            className="mb-1.5 block text-xs font-semibold text-slate-700"
+                          >
+                            {view === "borrow-form"
+                              ? "Borrow Date *"
+                              : "Pickup Date *"}
+                          </label>
+                          <input
+                            id="start-date"
+                            type="date"
+                            required
+                            min={getTodayIsoLocal()}
+                            value={borrowDate}
+                            onChange={(e) => {
+                              const nextStart = e.target.value;
+                              const today = getTodayIsoLocal();
+                              if (nextStart && nextStart < today) {
+                                setBorrowDate(today);
+                                setRequestErrors((prev) => ({
+                                  ...prev,
+                                  startDate: "Past dates cannot be selected.",
+                                }));
+                                return;
+                              }
+                              setBorrowDate(nextStart);
+                              if (dueDate && nextStart && dueDate < nextStart) {
+                                setDueDate(nextStart);
+                              }
                               setRequestErrors((prev) => ({
                                 ...prev,
-                                startDate: "Past dates cannot be selected.",
+                                startDate: "",
+                                dueDate: "",
                               }));
-                              return;
-                            }
-                            setBorrowDate(nextStart);
-                            if (dueDate && nextStart && dueDate < nextStart) {
-                              setDueDate(nextStart);
-                            }
-                            setRequestErrors((prev) => ({
-                              ...prev,
-                              startDate: "",
-                              dueDate: "",
-                            }));
-                            requestKeyRef.current = null;
-                          }}
-                          aria-invalid={Boolean(requestErrors.startDate)}
-                          className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
-                            requestErrors.startDate
-                              ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
-                              : "border-slate-200 focus:border-[#dca03a]"
-                          }`}
-                        />
-                        {requestErrors.startDate && (
-                          <p className="mt-1 text-xs font-medium text-rose-600">
-                            {requestErrors.startDate}
-                          </p>
-                        )}
-                      </div>
-                      <div>
-                        <label
-                          htmlFor="due-date"
-                          className="mb-1.5 block text-xs font-semibold text-slate-700"
-                        >
-                          Return / Due Date *
-                        </label>
-                        <input
-                          id="due-date"
-                          type="date"
-                          required
-                          min={borrowDate || getTodayIsoLocal()}
-                          value={dueDate}
-                          onChange={(e) => {
-                            setDueDate(e.target.value);
-                            setRequestErrors((prev) => ({
-                              ...prev,
-                              dueDate: "",
-                            }));
-                            requestKeyRef.current = null;
-                          }}
-                          aria-invalid={Boolean(requestErrors.dueDate)}
-                          className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
-                            requestErrors.dueDate
-                              ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
-                              : "border-slate-200 focus:border-[#dca03a]"
-                          }`}
-                        />
-                        {requestErrors.dueDate && (
-                          <p className="mt-1 text-xs font-medium text-rose-600">
-                            {requestErrors.dueDate}
-                          </p>
-                        )}
-                      </div>
-                    </div>
+                              requestKeyRef.current = null;
+                            }}
+                            aria-invalid={Boolean(requestErrors.startDate)}
+                            className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
+                              requestErrors.startDate
+                                ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
+                                : "border-slate-200 focus:border-[#dca03a]"
+                            }`}
+                          />
+                          {requestErrors.startDate && (
+                            <p className="mt-1 text-xs font-medium text-rose-600">
+                              {requestErrors.startDate}
+                            </p>
+                          )}
+                        </div>
 
-                    {(view === "reserve-form" || view === "facility-form") && (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                         <div>
                           <label
                             htmlFor="pickup-time"
@@ -2979,6 +3181,8 @@ export default function UniversityPortal({
                           >
                             {view === "facility-form"
                               ? "Start Time *"
+                              : view === "borrow-form"
+                              ? "Borrow Time *"
                               : "Pickup Time *"}
                           </label>
                           <input
@@ -2993,6 +3197,44 @@ export default function UniversityPortal({
                             className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-800 focus:border-[#dca03a] focus:outline-none"
                           />
                         </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <label
+                            htmlFor="due-date"
+                            className="mb-1.5 block text-xs font-semibold text-slate-700"
+                          >
+                            Return / Due Date *
+                          </label>
+                          <input
+                            id="due-date"
+                            type="date"
+                            required
+                            min={borrowDate || getTodayIsoLocal()}
+                            value={dueDate}
+                            onChange={(e) => {
+                              setDueDate(e.target.value);
+                              setRequestErrors((prev) => ({
+                                ...prev,
+                                dueDate: "",
+                              }));
+                              requestKeyRef.current = null;
+                            }}
+                            aria-invalid={Boolean(requestErrors.dueDate)}
+                            className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
+                              requestErrors.dueDate
+                                ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
+                                : "border-slate-200 focus:border-[#dca03a]"
+                            }`}
+                          />
+                          {requestErrors.dueDate && (
+                            <p className="mt-1 text-xs font-medium text-rose-600">
+                              {requestErrors.dueDate}
+                            </p>
+                          )}
+                        </div>
+
                         <div>
                           <label
                             htmlFor="due-time"
@@ -3000,7 +3242,7 @@ export default function UniversityPortal({
                           >
                             {view === "facility-form"
                               ? "End Time *"
-                              : "Due Time *"}
+                              : "Return / Due Time *"}
                           </label>
                           <input
                             id="due-time"
@@ -3015,7 +3257,35 @@ export default function UniversityPortal({
                           />
                         </div>
                       </div>
-                    )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="request-reason"
+                        className="mb-1.5 block text-xs font-semibold text-slate-700"
+                      >
+                        Purpose / Reason{" "}
+                        <span className="font-normal text-slate-400">
+                          (Optional — e.g. Laboratory experiment, PE practice, org event)
+                        </span>
+                      </label>
+                      <input
+                        id="request-reason"
+                        type="text"
+                        maxLength={200}
+                        value={formReason}
+                        onChange={(e) => {
+                          setFormReason(e.target.value);
+                          requestKeyRef.current = null;
+                        }}
+                        placeholder={
+                          view === "facility-form"
+                            ? "e.g. Student Council General Assembly"
+                            : "e.g. Biology 101 Lab Session"
+                        }
+                        className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 focus:border-[#dca03a] focus:outline-none"
+                      />
+                    </div>
 
                     <div id="request-letter-section">
                       <label
@@ -3125,6 +3395,7 @@ export default function UniversityPortal({
                       </div>
                     </div>
                   </form>
+                  )}
                 </div>
               )}
 
@@ -3132,15 +3403,15 @@ export default function UniversityPortal({
               {view === "requests" && (
                 <div className="space-y-6">
                   <div>
-                    <p className="text-[11px] font-bold tracking-wider text-[#f0b84c] uppercase">
+                    <p className="text-[11px] font-bold tracking-wider text-[#b57917] uppercase">
                       Request Tracker
                     </p>
-                    <h2 className="text-2xl font-bold text-white">
+                    <h2 className="text-2xl font-bold text-slate-900">
                       My Borrow
                     </h2>
-                    <p className="mt-1 text-sm text-slate-200">
+                    <p className="mt-1 text-sm text-slate-500">
                       Track pending, declined, and currently borrowed equipment
-                      requests in one place.
+                      and facility requests in one place.
                     </p>
                   </div>
 
@@ -3149,10 +3420,10 @@ export default function UniversityPortal({
                       const matchedItem = equipment.find(
                         (e) => e.id === req.equipmentId
                       );
-                      const parsedNumericId =
-                        matchedItem?.numericId ??
-                        (Number(req.equipmentId.replace(/\D/g, "")) ||
-                          undefined);
+                      const parsedNumericId = parseEquipmentNumericId(
+                        req.equipmentId,
+                        matchedItem?.numericId
+                      );
                       const statusPill =
                         req.status === "Declined"
                           ? {
@@ -3161,7 +3432,10 @@ export default function UniversityPortal({
                             }
                           : req.status === "Approved"
                           ? {
-                              label: "Approved · Currently Borrowed",
+                              label:
+                                req.category === "Campus Facilities"
+                                  ? "Approved · Facility Booked"
+                                  : "Approved · Currently Borrowed",
                               classes: "bg-emerald-50 text-emerald-700",
                             }
                           : {
@@ -3191,6 +3465,7 @@ export default function UniversityPortal({
                                   numericId: parsedNumericId,
                                   name: req.equipmentName,
                                   category: req.category,
+                                  imageUrl: matchedItem?.imageUrl,
                                 })}
                                 alt={req.equipmentName}
                                 className="h-14 w-20 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
@@ -3234,6 +3509,18 @@ export default function UniversityPortal({
                             </div>
                           </div>
 
+                          {req.status === "Declined" && (
+                            <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50/80 px-4 py-3">
+                              <p className="text-xs font-semibold text-rose-700">
+                                Reason for Decline
+                              </p>
+                              <p className="mt-0.5 text-sm font-medium text-rose-900">
+                                {req.declineReason ||
+                                  "No reason was provided by the administrator."}
+                              </p>
+                            </div>
+                          )}
+
                           {req.reason && (
                             <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
                               <p className="text-xs text-slate-400">
@@ -3257,22 +3544,47 @@ export default function UniversityPortal({
                                 <div className="flex shrink-0 items-center gap-3">
                                   <button
                                     type="button"
-                                    onClick={() =>
+                                    onClick={() => {
+                                      const isPdfOrig = Boolean(
+                                        req.letterFileUrl?.startsWith(
+                                          "data:application/pdf"
+                                        ) ||
+                                          req.letterFileName
+                                            ?.toLowerCase()
+                                            .endsWith(".pdf")
+                                      );
+                                      const signedIsPdf = Boolean(
+                                        req.signedLetterFileUrl?.startsWith(
+                                          "data:application/pdf"
+                                        )
+                                      );
                                       setDocPreview({
                                         title:
                                           req.signedLetterFileUrl ||
                                           req.adminSignatureUrl
                                             ? `Signed Letter · ${req.requestCode}`
                                             : `Submitted Letter · ${req.requestCode}`,
-                                        url:
-                                          req.signedLetterFileUrl ||
-                                          req.letterFileUrl!,
-                                        fileName:
-                                          req.signedLetterFileName ||
-                                          req.letterFileName!,
-                                        signatureUrl: req.adminSignatureUrl,
-                                      })
-                                    }
+                                        url: isPdfOrig
+                                          ? signedIsPdf
+                                            ? req.signedLetterFileUrl!
+                                            : req.letterFileUrl!
+                                          : req.signedLetterFileUrl ||
+                                            req.letterFileUrl!,
+                                        fileName: isPdfOrig
+                                          ? signedIsPdf
+                                            ? req.signedLetterFileName ||
+                                              req.letterFileName!
+                                            : req.letterFileName!
+                                          : req.signedLetterFileName ||
+                                            req.letterFileName!,
+                                        signatureUrl: signedIsPdf
+                                          ? undefined
+                                          : req.adminSignatureUrl ||
+                                            (isPdfOrig
+                                              ? req.signedLetterFileUrl
+                                              : undefined),
+                                      });
+                                    }}
                                     className="cursor-pointer text-xs font-bold text-[#111c2d] hover:underline"
                                   >
                                     View
@@ -3310,19 +3622,46 @@ export default function UniversityPortal({
                               <div className="flex shrink-0 items-center gap-3">
                                 <button
                                   type="button"
-                                  onClick={() =>
+                                  onClick={() => {
+                                    const isPdfOrig = Boolean(
+                                      req.letterFileUrl?.startsWith(
+                                        "data:application/pdf"
+                                      ) ||
+                                        req.letterFileName
+                                          ?.toLowerCase()
+                                          .endsWith(".pdf")
+                                    );
+                                    const signedIsPdf = Boolean(
+                                      req.signedLetterFileUrl?.startsWith(
+                                        "data:application/pdf"
+                                      )
+                                    );
                                     setDocPreview({
                                       title: `Signed Letter · ${req.requestCode}`,
-                                      url:
-                                        req.signedLetterFileUrl ||
-                                        req.letterFileUrl!,
-                                      fileName:
-                                        req.signedLetterFileName ||
-                                        req.letterFileName ||
-                                        "signed-letter",
-                                      signatureUrl: req.adminSignatureUrl,
-                                    })
-                                  }
+                                      url: isPdfOrig
+                                        ? signedIsPdf
+                                          ? req.signedLetterFileUrl!
+                                          : req.letterFileUrl!
+                                        : req.signedLetterFileUrl ||
+                                          req.letterFileUrl!,
+                                      fileName: isPdfOrig
+                                        ? signedIsPdf
+                                          ? req.signedLetterFileName ||
+                                            req.letterFileName ||
+                                            "signed-letter.pdf"
+                                          : req.letterFileName ||
+                                            "signed-letter.pdf"
+                                        : req.signedLetterFileName ||
+                                          req.letterFileName ||
+                                          "signed-letter",
+                                      signatureUrl: signedIsPdf
+                                        ? undefined
+                                        : req.adminSignatureUrl ||
+                                          (isPdfOrig
+                                            ? req.signedLetterFileUrl
+                                            : undefined),
+                                    });
+                                  }}
                                   className="cursor-pointer text-xs font-bold text-emerald-800 hover:underline"
                                 >
                                   View Signed Letter
@@ -3368,21 +3707,21 @@ export default function UniversityPortal({
                         key: "pending",
                         title: "Pending for Approval",
                         items: pendingRequests,
-                        countClass: "text-[#f0b84c]",
+                        countClass: "text-[#b57917]",
                         emptyText: "No requests pending for approval.",
                       },
                       {
                         key: "declined",
                         title: "Declined",
                         items: declinedRequests,
-                        countClass: "text-rose-300",
+                        countClass: "text-rose-600",
                         emptyText: "No declined requests.",
                       },
                       {
                         key: "borrowed",
                         title: "Currently Borrowed",
                         items: borrowedRequests,
-                        countClass: "text-emerald-300",
+                        countClass: "text-emerald-600",
                         emptyText: "No currently borrowed equipment.",
                       },
                     ];
@@ -3390,7 +3729,7 @@ export default function UniversityPortal({
                     return sections.map((section) => (
                       <div key={section.key} className="space-y-3">
                         <div className="flex items-center justify-between">
-                          <h3 className="text-sm font-bold text-white">
+                          <h3 className="text-sm font-bold text-slate-900">
                             {section.title}
                           </h3>
                           <span
@@ -3412,6 +3751,118 @@ export default function UniversityPortal({
                       </div>
                     ));
                   })()}
+                </div>
+              )}
+
+              {/* MY RETURNED VIEW */}
+              {view === "returned" && (
+                <div className="mx-auto max-w-4xl space-y-6">
+                  <div>
+                    <p className="text-[11px] font-bold tracking-wider text-[#b57917] uppercase">
+                      Return History
+                    </p>
+                    <h2 className="text-2xl font-bold text-slate-900">
+                      My Returned
+                    </h2>
+                    <p className="mt-1 text-sm text-slate-500">
+                      Review all equipment and campus facilities you have
+                      returned.
+                    </p>
+                  </div>
+
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Returned Items &amp; Facilities
+                      </h3>
+                      <span className="text-xs font-bold text-emerald-600">
+                        {returnedRequests.length}
+                      </span>
+                    </div>
+
+                    {returnedRequests.length === 0 ? (
+                      <div className="rounded-2xl border border-slate-200/80 bg-white p-8 text-center text-xs text-slate-400">
+                        No returned equipment yet.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200/80 bg-white/95 shadow-sm">
+                        {returnedRequests.map((req) => {
+                          const matchedItem = equipment.find(
+                            (e) => e.id === req.equipmentId
+                          );
+                          const parsedNumericId = parseEquipmentNumericId(
+                            req.equipmentId,
+                            matchedItem?.numericId
+                          );
+                          return (
+                            <div key={req.id} className="p-6 sm:p-7">
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="flex items-start gap-3.5">
+                                  <img
+                                    src={getEquipmentPhotoUrl({
+                                      numericId: parsedNumericId,
+                                      name: req.equipmentName,
+                                      category: req.category,
+                                      imageUrl: matchedItem?.imageUrl,
+                                    })}
+                                    alt={req.equipmentName}
+                                    className="h-14 w-20 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
+                                  />
+                                  <div>
+                                    <h4 className="text-base font-bold text-slate-900">
+                                      {req.equipmentName}
+                                    </h4>
+                                    <p className="mt-0.5 text-sm text-slate-500">
+                                      {req.category} · {req.storageLocation}
+                                    </p>
+                                  </div>
+                                </div>
+                                <span className="rounded-xl bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700">
+                                  ✓ Returned
+                                </span>
+                              </div>
+
+                              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                  <p className="text-xs text-slate-400">
+                                    {req.type === "Reserve"
+                                      ? "Pickup date"
+                                      : "Borrow date"}
+                                  </p>
+                                  <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                    {req.startDate}
+                                    {req.pickupTime
+                                      ? ` at ${req.pickupTime}`
+                                      : ""}
+                                  </p>
+                                </div>
+                                <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                  <p className="text-xs text-slate-400">
+                                    Due date
+                                  </p>
+                                  <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                    {req.dueDate}
+                                    {req.dueTime ? ` at ${req.dueTime}` : ""}
+                                  </p>
+                                </div>
+                              </div>
+
+                              {req.reason && (
+                                <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
+                                  <p className="text-xs text-slate-400">
+                                    Reason for borrowing
+                                  </p>
+                                  <p className="mt-0.5 text-sm font-medium text-slate-700">
+                                    {req.reason}
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -5516,11 +5967,16 @@ export default function UniversityPortal({
                     className="mx-auto max-h-[72vh] rounded-xl object-contain shadow-sm"
                   />
                   {docPreview.signatureUrl && (
-                    <img
-                      src={docPreview.signatureUrl}
-                      alt="Admin signature"
-                      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                    />
+                    <div className="pointer-events-none absolute right-3 bottom-3 flex flex-col items-end rounded-xl border border-emerald-200 bg-white/95 px-3 py-2 shadow-md">
+                      <span className="text-[10px] font-bold tracking-wider text-emerald-700 uppercase">
+                        ✓ Approved Signature
+                      </span>
+                      <img
+                        src={docPreview.signatureUrl}
+                        alt="Admin signature"
+                        className="mt-1 max-h-16 max-w-44 object-contain"
+                      />
+                    </div>
                   )}
                 </div>
               ) : docPreview.url.startsWith("data:application/pdf") ? (
@@ -5531,11 +5987,16 @@ export default function UniversityPortal({
                     className="h-full w-full"
                   />
                   {docPreview.signatureUrl && (
-                    <img
-                      src={docPreview.signatureUrl}
-                      alt="Admin signature"
-                      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                    />
+                    <div className="pointer-events-none absolute right-4 bottom-4 flex flex-col items-end rounded-xl border border-emerald-200 bg-white/95 px-3 py-2 shadow-md">
+                      <span className="text-[10px] font-bold tracking-wider text-emerald-700 uppercase">
+                        ✓ Approved Signature
+                      </span>
+                      <img
+                        src={docPreview.signatureUrl}
+                        alt="Admin signature"
+                        className="mt-1 max-h-16 max-w-44 object-contain"
+                      />
+                    </div>
                   )}
                 </div>
               ) : (

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { PDFDocument } from "pdf-lib";
 
 interface LetterAnnotatorProps {
   imageSrc?: string;
@@ -35,10 +36,19 @@ export default function LetterAnnotator({
   const [penColor, setPenColor] = useState("#1d4ed8");
   const [penWidth, setPenWidth] = useState(3);
   const [hasDrawing, setHasDrawing] = useState(false);
+  const [pdfPageCount, setPdfPageCount] = useState(1);
+  const [selectedPage, setSelectedPage] = useState(1);
+  const [pdfPagePreviewUrl, setPdfPagePreviewUrl] = useState<string | null>(null);
+  const [pdfPageAspect, setPdfPageAspect] = useState<number>(8.5 / 11);
+  const [isEmbeddingPdf, setIsEmbeddingPdf] = useState(false);
+  const pdfBytesRef = useRef<Uint8Array | null>(null);
 
-  const isPdf = Boolean(imageSrc && imageSrc.startsWith("data:application/pdf"));
+  const isPdf = Boolean(
+    (imageSrc && imageSrc.startsWith("data:application/pdf")) ||
+      (originalFileName && originalFileName.toLowerCase().endsWith(".pdf"))
+  );
 
-  function redrawCanvas() {
+  const redrawCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -75,7 +85,7 @@ export default function LetterAnnotator({
       }
       ctx.stroke();
     }
-  }
+  }, [isPdf]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -95,18 +105,88 @@ export default function LetterAnnotator({
         redrawCanvas();
       };
       img.src = imageSrc;
-    } else if (isPdf) {
+    } else if (isPdf && imageSrc) {
       baseImageRef.current = null;
-      canvas.width = 760;
-      canvas.height = 520;
+      let cancelled = false;
+      (async () => {
+        try {
+          const res = await fetch(imageSrc);
+          const buf = await res.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          pdfBytesRef.current = bytes;
+          const doc = await PDFDocument.load(bytes);
+          const count = Math.max(1, doc.getPageCount());
+          if (!cancelled) {
+            setPdfPageCount(count);
+            setSelectedPage((prev) => Math.min(Math.max(1, prev), count));
+          }
+        } catch {
+          pdfBytesRef.current = null;
+        }
+      })();
+      canvas.width = 850;
+      canvas.height = 1100;
       redrawCanvas();
+      return () => {
+        cancelled = true;
+      };
     } else {
       baseImageRef.current = null;
       canvas.width = 640;
       canvas.height = 220;
       redrawCanvas();
     }
-  }, [imageSrc, isPdf]);
+  }, [imageSrc, isPdf, redrawCanvas]);
+
+  useEffect(() => {
+    if (!isPdf || !pdfBytesRef.current) {
+      setPdfPagePreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    (async () => {
+      try {
+        const srcDoc = await PDFDocument.load(pdfBytesRef.current!);
+        const pageIdx = Math.min(
+          Math.max(0, selectedPage - 1),
+          srcDoc.getPageCount() - 1
+        );
+        const targetPage = srcDoc.getPage(pageIdx);
+        const { width, height } = targetPage.getSize();
+        const aspect = width > 0 && height > 0 ? width / height : 8.5 / 11;
+
+        const singleDoc = await PDFDocument.create();
+        const [copied] = await singleDoc.copyPages(srcDoc, [pageIdx]);
+        singleDoc.addPage(copied);
+        const singleBytes = await singleDoc.save();
+        const blob = new Blob([new Uint8Array(singleBytes)], {
+          type: "application/pdf",
+        });
+        objectUrl = URL.createObjectURL(blob);
+
+        if (!cancelled) {
+          setPdfPageAspect(aspect);
+          setPdfPagePreviewUrl(objectUrl);
+          const canvas = canvasRef.current;
+          if (canvas) {
+            canvas.width = Math.round(width * 2) || 850;
+            canvas.height = Math.round(height * 2) || 1100;
+            strokesRef.current = [];
+            activeStrokeRef.current = null;
+            setHasDrawing(false);
+            redrawCanvas();
+          }
+        }
+      } catch {
+        if (!cancelled) setPdfPagePreviewUrl(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [isPdf, selectedPage, pdfPageCount, redrawCanvas]);
 
   function notifyDraft(nextHasDrawing: boolean) {
     setHasDrawing(nextHasDrawing);
@@ -165,12 +245,45 @@ export default function LetterAnnotator({
     redrawCanvas();
   }
 
-  function handleSave() {
-    if (!canvasRef.current || !hasDrawing) return;
-    const baseName = (originalFileName || "request-letter.png").replace(
+  async function handleSave() {
+    if (!canvasRef.current || !hasDrawing || isEmbeddingPdf) return;
+    redrawCanvas();
+    const baseName = (originalFileName || "request-letter").replace(
       /\.[^.]+$/,
       ""
     );
+
+    if (isPdf && pdfBytesRef.current) {
+      setIsEmbeddingPdf(true);
+      try {
+        const pdfDoc = await PDFDocument.load(pdfBytesRef.current);
+        const pageIdx = Math.min(
+          Math.max(0, selectedPage - 1),
+          pdfDoc.getPageCount() - 1
+        );
+        const page = pdfDoc.getPage(pageIdx);
+        const { width, height } = page.getSize();
+        const sigDataUrl = canvasRef.current.toDataURL("image/png");
+        const pngImage = await pdfDoc.embedPng(sigDataUrl);
+        page.drawImage(pngImage, {
+          x: 0,
+          y: 0,
+          width,
+          height,
+        });
+        const signedBytes = await pdfDoc.save();
+        let binary = "";
+        for (let i = 0; i < signedBytes.length; i++) {
+          binary += String.fromCharCode(signedBytes[i]);
+        }
+        const signedPdfDataUrl = `data:application/pdf;base64,${btoa(binary)}`;
+        onSaveSigned(`signed-${baseName}.pdf`, signedPdfDataUrl, false);
+        return;
+      } finally {
+        setIsEmbeddingPdf(false);
+      }
+    }
+
     onSaveSigned(
       `signed-${baseName}.png`,
       canvasRef.current.toDataURL("image/png"),
@@ -212,9 +325,34 @@ export default function LetterAnnotator({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isPdf && pdfPageCount > 1 && (
+            <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+              <button
+                type="button"
+                disabled={selectedPage <= 1}
+                onClick={() => setSelectedPage((p) => Math.max(1, p - 1))}
+                className="cursor-pointer px-1 hover:text-[#b57917] disabled:opacity-40"
+              >
+                &larr;
+              </button>
+              <span>
+                Page {selectedPage} / {pdfPageCount}
+              </span>
+              <button
+                type="button"
+                disabled={selectedPage >= pdfPageCount}
+                onClick={() =>
+                  setSelectedPage((p) => Math.min(pdfPageCount, p + 1))
+                }
+                className="cursor-pointer px-1 hover:text-[#b57917] disabled:opacity-40"
+              >
+                &rarr;
+              </button>
+            </div>
+          )}
           <button
             type="button"
-            disabled={!hasDrawing}
+            disabled={!hasDrawing || isEmbeddingPdf}
             onClick={handleUndo}
             className="cursor-pointer rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
           >
@@ -230,21 +368,28 @@ export default function LetterAnnotator({
           </button>
           <button
             type="button"
-            disabled={!hasDrawing}
+            disabled={!hasDrawing || isEmbeddingPdf}
             onClick={handleSave}
             className="cursor-pointer rounded-lg bg-[#111c2d] px-3.5 py-1 text-[11px] font-bold text-[#dca03a] hover:bg-[#1b2b44] disabled:cursor-not-allowed disabled:opacity-40"
           >
-            ✓ Done
+            {isEmbeddingPdf ? "Saving..." : "✓ Done"}
           </button>
         </div>
       </div>
 
       {isPdf ? (
-        <div className="relative h-[52vh] w-full overflow-hidden rounded-lg border border-slate-300 bg-white shadow-xs">
+        <div
+          style={{ aspectRatio: String(pdfPageAspect) }}
+          className="relative mx-auto max-h-[60vh] w-auto max-w-full overflow-hidden rounded-lg border border-slate-300 bg-white shadow-xs"
+        >
           <iframe
-            src={imageSrc}
+            src={
+              pdfPagePreviewUrl
+                ? `${pdfPagePreviewUrl}#toolbar=0&navpanes=0&scrollbar=0&view=Fit`
+                : `${imageSrc}#page=${selectedPage}&toolbar=0&navpanes=0&scrollbar=0&view=Fit`
+            }
             title={originalFileName || "Request Letter PDF"}
-            className="h-full w-full pointer-events-none"
+            className="pointer-events-none h-full w-full border-0"
           />
           <canvas
             ref={canvasRef}

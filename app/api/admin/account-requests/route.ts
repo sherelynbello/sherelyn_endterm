@@ -15,6 +15,8 @@ import { readJsonBody } from "@/lib/request-helpers";
 interface UpdateAccountRequestPayload {
   requestId?: string;
   status?: AccountRequestStatus;
+  adminName?: string;
+  adminEmail?: string;
 }
 
 export async function PATCH(request: Request) {
@@ -56,14 +58,17 @@ export async function PATCH(request: Request) {
         };
       }
 
+      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
+      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+
       await updateAccountRequestStatus(reqItem.id, nextStatus);
 
       if (nextStatus === "Approved") {
         if (reqItem.action === "delete") {
           await deleteMemberCascade(reqItem.email);
           await recordAuditLog({
-            actorName: "Equipment Admin",
-            actorEmail: "admin@jdjs.edu",
+            actorName: adminName,
+            actorEmail: adminEmail,
             actorRole: "Admin",
             category: "Account",
             action: "Account Deletion Approved",
@@ -88,8 +93,8 @@ export async function PATCH(request: Request) {
         await deletePendingRequestsByEmail(reqItem.email);
 
         await recordAuditLog({
-          actorName: "Equipment Admin",
-          actorEmail: "admin@jdjs.edu",
+          actorName: adminName,
+          actorEmail: adminEmail,
           actorRole: "Admin",
           category: "Account",
           action: "Account Deactivation Approved",
@@ -107,8 +112,8 @@ export async function PATCH(request: Request) {
       }
 
       await recordAuditLog({
-        actorName: "Equipment Admin",
-        actorEmail: "admin@jdjs.edu",
+        actorName: adminName,
+        actorEmail: adminEmail,
         actorRole: "Admin",
         category: "Account",
         action: `Account ${

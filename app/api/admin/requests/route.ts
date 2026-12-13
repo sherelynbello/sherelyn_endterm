@@ -8,6 +8,7 @@ import {
   listRequests,
   recordAuditLog,
   RequestStatus,
+  syncFacilityUnits,
   updateRequest,
 } from "@/lib/university-store";
 import { readJsonBody } from "@/lib/request-helpers";
@@ -19,6 +20,8 @@ interface UpdateRequestStatusPayload {
   signedLetterFileUrl?: string;
   adminSignatureUrl?: string;
   approvedBy?: string;
+  adminEmail?: string;
+  declineReason?: string;
 }
 
 const VALID_STATUSES: RequestStatus[] = [
@@ -39,6 +42,7 @@ export async function PATCH(request: Request) {
     "admin:request:update",
     parsed.rawBody,
     async () => {
+      try {
       const requestId = (parsed.data.requestId ?? "").trim();
       const nextStatus = parsed.data.status;
       const signedLetterFileName = (
@@ -51,11 +55,22 @@ export async function PATCH(request: Request) {
         parsed.data.adminSignatureUrl ?? ""
       ).trim();
       const approvedBy = (parsed.data.approvedBy ?? "").trim();
+      const adminEmail = (parsed.data.adminEmail ?? "").trim();
+      const declineReason = (parsed.data.declineReason ?? "").trim();
 
       if (!requestId || !nextStatus || !VALID_STATUSES.includes(nextStatus)) {
         return {
           status: 400,
           body: { error: "Valid requestId and target status are required." },
+        };
+      }
+
+      if (nextStatus === "Declined" && declineReason.length < 3) {
+        return {
+          status: 400,
+          body: {
+            error: "Please state a reason before declining this request.",
+          },
         };
       }
 
@@ -78,9 +93,10 @@ export async function PATCH(request: Request) {
       }
 
       const item = await getEquipmentById(reqItem.equipmentId);
+      const isFacility = item?.category === "Campus Facilities";
       if (item && prevStatus !== nextStatus) {
         if (prevStatus !== "Approved" && nextStatus === "Approved") {
-          if (item.category === "Campus Facilities") {
+          if (isFacility) {
             const allRequests = await listRequests();
             const overlap = allRequests.find(
               (r) =>
@@ -106,9 +122,13 @@ export async function PATCH(request: Request) {
               },
             };
           }
-          await adjustEquipmentUnits(item.id, -1);
+          if (!isFacility) {
+            await adjustEquipmentUnits(item.id, -1);
+          }
         } else if (prevStatus === "Approved" && nextStatus !== "Approved") {
-          await adjustEquipmentUnits(item.id, 1);
+          if (!isFacility) {
+            await adjustEquipmentUnits(item.id, 1);
+          }
         }
       }
 
@@ -126,12 +146,18 @@ export async function PATCH(request: Request) {
       if (hasSignatureOverlay) {
         updateFields.admin_signature_url = adminSignatureUrl;
       }
+      if (nextStatus === "Declined" && declineReason) {
+        updateFields.decline_reason = declineReason;
+      }
 
       await updateRequest(reqItem.id, updateFields);
+      if (item && isFacility && prevStatus !== nextStatus) {
+        await syncFacilityUnits(item.id);
+      }
 
       await recordAuditLog({
         actorName: approvedBy || "Equipment Admin",
-        actorEmail: "admin@jdjs.edu",
+        actorEmail: adminEmail || "admin@jdjs.edu",
         actorRole: "Admin",
         category: "Borrow",
         action:
@@ -139,7 +165,11 @@ export async function PATCH(request: Request) {
             ? "Item Returned"
             : `Request ${nextStatus}`,
         target: `${reqItem.requestCode} · ${reqItem.equipmentName}`,
-        details: `${reqItem.borrowerName} (${reqItem.email}) status changed from ${prevStatus} to ${nextStatus}.`,
+        details: `${reqItem.borrowerName} (${reqItem.email}) status changed from ${prevStatus} to ${nextStatus}.${
+          nextStatus === "Declined" && declineReason
+            ? ` Reason: "${declineReason}".`
+            : ""
+        }`,
       });
 
       return {
@@ -149,6 +179,14 @@ export async function PATCH(request: Request) {
           ...(await getAdminOverviewPayload()),
         },
       };
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Unable to update request.";
+        return {
+          status: 500,
+          body: { error: msg },
+        };
+      }
     }
   );
 }

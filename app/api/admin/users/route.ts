@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { withIdempotency } from "@/lib/idempotency";
 import {
+  deletePendingRequestsByEmail,
   EMAIL_REGEX,
   getAdminOverviewPayload,
   getMemberByEmail,
@@ -17,6 +18,10 @@ interface UpdateMemberPayload {
   email?: string;
   deactivated?: boolean;
   memberRole?: MemberRole;
+  deactivationReasons?: string[];
+  deactivationNote?: string;
+  adminName?: string;
+  adminEmail?: string;
 }
 
 export async function PATCH(request: Request) {
@@ -46,9 +51,42 @@ export async function PATCH(request: Request) {
       const updates: string[] = [];
 
       if (typeof parsed.data.deactivated === "boolean") {
-        await setMemberDeactivation(email, parsed.data.deactivated);
+        const cleanReasons = Array.isArray(parsed.data.deactivationReasons)
+          ? parsed.data.deactivationReasons
+              .map((r) => String(r).trim())
+              .filter(Boolean)
+          : [];
+        const cleanNote = (parsed.data.deactivationNote ?? "").trim();
+
+        if (
+          parsed.data.deactivated &&
+          cleanReasons.length === 0 &&
+          cleanNote.length === 0
+        ) {
+          return {
+            status: 400,
+            body: {
+              error:
+                "Please select or enter at least one reason before deactivating this account.",
+            },
+          };
+        }
+
+        await setMemberDeactivation(
+          email,
+          parsed.data.deactivated,
+          parsed.data.deactivated ? cleanReasons : undefined,
+          parsed.data.deactivated ? cleanNote || undefined : undefined
+        );
+        if (parsed.data.deactivated) {
+          await deletePendingRequestsByEmail(email);
+        }
         updates.push(
-          parsed.data.deactivated ? "deactivated" : "reactivated"
+          parsed.data.deactivated
+            ? `deactivated (${[...cleanReasons, cleanNote]
+                .filter(Boolean)
+                .join(" — ")})`
+            : "reactivated"
         );
       }
 
@@ -67,9 +105,12 @@ export async function PATCH(request: Request) {
         };
       }
 
+      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
+      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+
       await recordAuditLog({
-        actorName: "Equipment Admin",
-        actorEmail: "admin@jdjs.edu",
+        actorName: adminName,
+        actorEmail: adminEmail,
         actorRole: "Admin",
         category: "Account",
         action:

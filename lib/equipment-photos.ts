@@ -1,3 +1,15 @@
+export function parseEquipmentNumericId(
+  equipmentId?: string,
+  matchedNumericId?: number
+): number | undefined {
+  if (typeof matchedNumericId === "number" && Number.isFinite(matchedNumericId)) {
+    return matchedNumericId;
+  }
+  if (!equipmentId) return undefined;
+  const legacyMatch = equipmentId.trim().match(/^(?:eq-)?(\d{1,4})$/i);
+  return legacyMatch ? Number(legacyMatch[1]) : undefined;
+}
+
 export function getEquipmentPhotoUrl(item: {
   numericId?: number;
   name: string;
@@ -40,6 +52,14 @@ export function getEquipmentPhotoUrl(item: {
   }
 
   if (
+    item.numericId === 86 ||
+    (item.category === "Campus Facilities" &&
+      item.name.toLowerCase().includes("gym"))
+  ) {
+    return "/images/equipment/court-balls.jpg";
+  }
+
+  if (
     typeof item.numericId === "number" &&
     item.numericId >= 1 &&
     item.numericId <= 85
@@ -47,12 +67,14 @@ export function getEquipmentPhotoUrl(item: {
     return `/images/equipment/item-${item.numericId}.jpg`;
   }
 
-  // Fallback for newly added custom equipment items
+  // Fallback for newly added custom equipment/facility items
   switch (item.category) {
     case "Science Lab":
       return "/images/equipment/item-11.jpg";
     case "Sports Room":
       return "/images/equipment/item-21.jpg";
+    case "Gymnasium":
+      return "/images/equipment/court-balls.jpg";
     case "Media Studio":
       return "/images/equipment/item-30.jpg";
     case "DRRM":
@@ -60,7 +82,7 @@ export function getEquipmentPhotoUrl(item: {
     case "Maintenance Room":
       return "/images/equipment/item-70.jpg";
     case "Campus Facilities":
-      return "/images/equipment/item-78.jpg";
+      return "/images/equipment/item-80.jpg";
     default:
       return "/images/equipment/item-30.jpg";
   }

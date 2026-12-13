@@ -7,6 +7,7 @@ import {
   getMemberByEmail,
   getPendingSignup,
   normalizeEmail,
+  recordAuditLog,
   saveVerifiedMember,
   serializeStudent,
 } from "@/lib/university-store";
@@ -104,6 +105,16 @@ export async function POST(request: Request) {
       });
 
       await deletePendingSignup(email);
+
+      await recordAuditLog({
+        actorName: account.fullName,
+        actorEmail: email,
+        actorRole: "Member",
+        category: "Account",
+        action: "Account Registered & Verified",
+        target: account.fullName,
+        details: "New member completed email verification and created an account.",
+      });
 
       return {
         status: 201,

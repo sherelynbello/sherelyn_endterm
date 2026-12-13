@@ -1,8 +1,10 @@
 import { randomInt } from "crypto";
 import { NextResponse } from "next/server";
 import { withIdempotency } from "@/lib/idempotency";
+import { isSmtpConfigured, sendVerificationEmail } from "@/lib/mailer";
 import { validateStrongPassword } from "@/lib/password";
 import {
+  deletePendingSignup,
   EMAIL_REGEX,
   getMemberByEmail,
   normalizeEmail,
@@ -149,13 +151,41 @@ export async function POST(request: Request) {
       expiresAt: Date.now() + VERIFICATION_TTL_MS,
     });
 
+    if (!isSmtpConfigured()) {
+      await deletePendingSignup(email);
+      return {
+        status: 503,
+        body: {
+          error:
+            "Email delivery is not configured. Please check SMTP settings in .env.local.",
+        },
+      };
+    }
+
+    try {
+      await sendVerificationEmail({
+        to: email,
+        purpose: "signup",
+        code,
+        recipientName: firstName,
+      });
+    } catch {
+      await deletePendingSignup(email);
+      return {
+        status: 502,
+        body: {
+          error:
+            "Unable to send verification email. Please verify your SMTP configuration and try again.",
+        },
+      };
+    }
+
     return {
       status: 200,
       body: {
         requiresVerification: true,
         email,
-        demoCode: code,
-        message: `Verification code for ${email}: ${code}. Enter this 6-digit code to activate your account.`,
+        message: `Verification code sent to ${email}. Check your inbox (and spam folder) and enter the 6-digit code.`,
       },
     };
   });
