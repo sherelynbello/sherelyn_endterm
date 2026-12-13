@@ -63,53 +63,64 @@ export async function PATCH(request: NextRequest) {
       const adminName = session.admin.fullName;
       const adminEmail = session.admin.email;
 
+      const prevStatus = reqItem.status;
       await updateAccountRequestStatus(reqItem.id, nextStatus);
 
-      if (nextStatus === "Approved") {
-        if (reqItem.action === "delete") {
-          await deleteMemberCascade(reqItem.email);
+      try {
+        if (nextStatus === "Approved") {
+          if (reqItem.action === "delete") {
+            await deleteMemberCascade(reqItem.email);
+            await recordAuditLog({
+              actorName: adminName,
+              actorEmail: adminEmail,
+              actorRole: "Admin",
+              category: "Account",
+              action: "Account Deletion Approved",
+              target: `${reqItem.requestCode} · ${reqItem.fullName}`,
+              details: `Permanently deleted account (${reqItem.email}).`,
+            });
+            return {
+              status: 200,
+              body: {
+                message: `Approved deletion request ${reqItem.requestCode}: permanently deleted ${reqItem.fullName}'s account.`,
+                ...(await getAdminOverviewPayload()),
+              },
+            };
+          }
+
+          await setMemberDeactivation(
+            reqItem.email,
+            true,
+            reqItem.reasons,
+            reqItem.reasonNote
+          );
+          await deletePendingRequestsByEmail(reqItem.email);
+
           await recordAuditLog({
             actorName: adminName,
             actorEmail: adminEmail,
             actorRole: "Admin",
             category: "Account",
-            action: "Account Deletion Approved",
+            action: "Account Deactivation Approved",
             target: `${reqItem.requestCode} · ${reqItem.fullName}`,
-            details: `Permanently deleted account (${reqItem.email}).`,
+            details: `Deactivated account (${reqItem.email}).`,
           });
+
           return {
             status: 200,
             body: {
-              message: `Approved deletion request ${reqItem.requestCode}: permanently deleted ${reqItem.fullName}'s account.`,
+              message: `Approved deactivation request ${reqItem.requestCode}: ${reqItem.fullName}'s account is now deactivated.`,
               ...(await getAdminOverviewPayload()),
             },
           };
         }
-
-        await setMemberDeactivation(
-          reqItem.email,
-          true,
-          reqItem.reasons,
-          reqItem.reasonNote
-        );
-        await deletePendingRequestsByEmail(reqItem.email);
-
-        await recordAuditLog({
-          actorName: adminName,
-          actorEmail: adminEmail,
-          actorRole: "Admin",
-          category: "Account",
-          action: "Account Deactivation Approved",
-          target: `${reqItem.requestCode} · ${reqItem.fullName}`,
-          details: `Deactivated account (${reqItem.email}).`,
-        });
-
+      } catch (err) {
+        await updateAccountRequestStatus(reqItem.id, prevStatus).catch(() => {});
+        const msg =
+          err instanceof Error ? err.message : "Transaction interrupted; changes were rolled back.";
         return {
-          status: 200,
-          body: {
-            message: `Approved deactivation request ${reqItem.requestCode}: ${reqItem.fullName}'s account is now deactivated.`,
-            ...(await getAdminOverviewPayload()),
-          },
+          status: 500,
+          body: { error: msg },
         };
       }
 

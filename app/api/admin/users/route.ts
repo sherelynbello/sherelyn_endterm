@@ -51,53 +51,77 @@ export async function PATCH(request: NextRequest) {
       }
 
       const updates: string[] = [];
+      let deactivationUpdated = false;
+      const prevDeactivated = Boolean(student.deactivated);
+      const prevReasons = student.deactivationReasons;
+      const prevNote = student.deactivationNote;
 
-      if (typeof parsed.data.deactivated === "boolean") {
-        const cleanReasons = Array.isArray(parsed.data.deactivationReasons)
-          ? parsed.data.deactivationReasons
-              .map((r) => String(r).trim())
-              .filter(Boolean)
-          : [];
-        const cleanNote = (parsed.data.deactivationNote ?? "").trim();
-
-        if (
-          parsed.data.deactivated &&
-          cleanReasons.length === 0 &&
-          cleanNote.length === 0
-        ) {
-          return {
-            status: 400,
-            body: {
-              error:
-                "Please select or enter at least one reason before deactivating this account.",
-            },
-          };
-        }
-
-        await setMemberDeactivation(
-          email,
-          parsed.data.deactivated,
-          parsed.data.deactivated ? cleanReasons : undefined,
-          parsed.data.deactivated ? cleanNote || undefined : undefined
-        );
-        if (parsed.data.deactivated) {
-          await deletePendingRequestsByEmail(email);
-        }
-        updates.push(
-          parsed.data.deactivated
-            ? `deactivated (${[...cleanReasons, cleanNote]
+      try {
+        if (typeof parsed.data.deactivated === "boolean") {
+          const cleanReasons = Array.isArray(parsed.data.deactivationReasons)
+            ? parsed.data.deactivationReasons
+                .map((r) => String(r).trim())
                 .filter(Boolean)
-                .join(" — ")})`
-            : "reactivated"
-        );
-      }
+            : [];
+          const cleanNote = (parsed.data.deactivationNote ?? "").trim();
 
-      if (parsed.data.memberRole) {
-        if (!MEMBER_ROLES.includes(parsed.data.memberRole)) {
-          return { status: 400, body: { error: "Invalid member role." } };
+          if (
+            parsed.data.deactivated &&
+            cleanReasons.length === 0 &&
+            cleanNote.length === 0
+          ) {
+            return {
+              status: 400,
+              body: {
+                error:
+                  "Please select or enter at least one reason before deactivating this account.",
+              },
+            };
+          }
+
+          await setMemberDeactivation(
+            email,
+            parsed.data.deactivated,
+            parsed.data.deactivated ? cleanReasons : undefined,
+            parsed.data.deactivated ? cleanNote || undefined : undefined
+          );
+          deactivationUpdated = true;
+          if (parsed.data.deactivated) {
+            await deletePendingRequestsByEmail(email);
+          }
+          updates.push(
+            parsed.data.deactivated
+              ? `deactivated (${[...cleanReasons, cleanNote]
+                  .filter(Boolean)
+                  .join(" — ")})`
+              : "reactivated"
+          );
         }
-        await updateMemberRole(email, parsed.data.memberRole);
-        updates.push(`role set to ${parsed.data.memberRole}`);
+
+        if (parsed.data.memberRole) {
+          if (!MEMBER_ROLES.includes(parsed.data.memberRole)) {
+            return { status: 400, body: { error: "Invalid member role." } };
+          }
+          await updateMemberRole(email, parsed.data.memberRole);
+          updates.push(`role set to ${parsed.data.memberRole}`);
+        }
+      } catch (err) {
+        if (deactivationUpdated) {
+          await setMemberDeactivation(
+            email,
+            prevDeactivated,
+            prevReasons,
+            prevNote
+          ).catch(() => {});
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Transaction interrupted; member account was returned to its previous state.";
+        return {
+          status: 500,
+          body: { error: msg },
+        };
       }
 
       if (updates.length === 0) {

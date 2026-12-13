@@ -142,8 +142,33 @@ function conditionBadgeClass(condition: EquipmentCondition): string {
   }
 }
 
+const VALID_ADMIN_VIEWS: AdminView[] = [
+  "overview",
+  "requests",
+  "inventory",
+  "members",
+  "audit",
+];
+
+function getAdminViewStorageKey(email: string): string {
+  return `jdjs_admin_view_${email.trim().toLowerCase()}`;
+}
+
 export default function AdminPortal({ admin, onSignOut, onSessionExpired }: AdminPortalProps) {
-  const [view, setView] = useState<AdminView>("overview");
+  const [view, setView] = useState<AdminView>(() => {
+    if (typeof window === "undefined") return "overview";
+    try {
+      const saved = window.sessionStorage.getItem(
+        getAdminViewStorageKey(admin.email)
+      );
+      if (saved && VALID_ADMIN_VIEWS.includes(saved as AdminView)) {
+        return saved as AdminView;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return "overview";
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
 
@@ -467,6 +492,25 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
       document.removeEventListener("visibilitychange", syncIfVisible);
     };
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.sessionStorage.setItem(getAdminViewStorageKey(admin.email), view);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [admin.email, view]);
+
+  useEffect(() => {
+    if (!busyId) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [busyId]);
 
   useEffect(() => {
     if (!notice) return;

@@ -250,6 +250,52 @@ function getRequestScheduleLabels(
   };
 }
 
+type PersistedPortalDraft = {
+  view: PortalView;
+  profileTab?: "overview" | "settings";
+  formCategory?: string;
+  formEquipmentId?: string;
+  formReason?: string;
+  borrowDate?: string;
+  dueDate?: string;
+  pickupTime?: string;
+  dueTime?: string;
+  letterFileName?: string;
+  letterFileUrl?: string;
+  idempotencyKey?: string;
+  inFlight?: boolean;
+};
+
+const VALID_PORTAL_VIEWS: PortalView[] = [
+  "dashboard",
+  "browse",
+  "facilities",
+  "requests",
+  "returned",
+  "profile",
+  "borrow-form",
+  "reserve-form",
+  "facility-form",
+];
+
+function getPortalDraftStorageKey(email: string): string {
+  return `jdjs_portal_draft_${email.trim().toLowerCase()}`;
+}
+
+function readPortalDraft(email: string): PersistedPortalDraft | null {
+  if (typeof window === "undefined" || !email) return null;
+  try {
+    const raw = window.sessionStorage.getItem(getPortalDraftStorageKey(email));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPortalDraft>;
+    if (!parsed || typeof parsed.view !== "string") return null;
+    if (!VALID_PORTAL_VIEWS.includes(parsed.view as PortalView)) return null;
+    return parsed as PersistedPortalDraft;
+  } catch {
+    return null;
+  }
+}
+
 export default function UniversityPortal({
   student,
   onSignOut,
@@ -259,12 +305,17 @@ export default function UniversityPortal({
   const isProfileComplete = student.profileCompleted !== false;
   const isEmailVerified = student.idVerified !== false;
 
-  const [view, setView] = useState<PortalView>(
-    isProfileComplete ? "dashboard" : isEmailVerified ? "dashboard" : "profile"
-  );
-  const [profileTab, setProfileTab] = useState<"overview" | "settings">(
-    isProfileComplete ? "overview" : "settings"
-  );
+  const initialDraft = readPortalDraft(student.email);
+
+  const [view, setView] = useState<PortalView>(() => {
+    if (!isProfileComplete && !isEmailVerified) return "profile";
+    if (!isProfileComplete) return "profile";
+    return initialDraft?.view ?? "dashboard";
+  });
+  const [profileTab, setProfileTab] = useState<"overview" | "settings">(() => {
+    if (!isProfileComplete) return "settings";
+    return initialDraft?.profileTab ?? "overview";
+  });
   const [viewHistory, setViewHistory] = useState<PortalView[]>([]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -481,17 +532,52 @@ export default function UniversityPortal({
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
   // Borrow / Reserve Form state
-  const [formCategory, setFormCategory] = useState("");
-  const [formEquipmentId, setFormEquipmentId] = useState("");
-  const [formReason, setFormReason] = useState("");
-  const [letterFileName, setLetterFileName] = useState("");
-  const [letterFileUrl, setLetterFileUrl] = useState("");
-  const [borrowDate, setBorrowDate] = useState(getTodayIso());
-  const [dueDate, setDueDate] = useState(getTodayIso());
-  const [pickupTime, setPickupTime] = useState("09:00");
-  const [dueTime, setDueTime] = useState("10:00");
+  const [formCategory, setFormCategory] = useState(
+    () => initialDraft?.formCategory ?? ""
+  );
+  const [formEquipmentId, setFormEquipmentId] = useState(
+    () => initialDraft?.formEquipmentId ?? ""
+  );
+  const [formReason, setFormReason] = useState(
+    () => initialDraft?.formReason ?? ""
+  );
+  const [letterFileName, setLetterFileName] = useState(
+    () => initialDraft?.letterFileName ?? ""
+  );
+  const [letterFileUrl, setLetterFileUrl] = useState(
+    () => initialDraft?.letterFileUrl ?? ""
+  );
+  const [borrowDate, setBorrowDate] = useState(
+    () => initialDraft?.borrowDate ?? getTodayIso()
+  );
+  const [dueDate, setDueDate] = useState(
+    () => initialDraft?.dueDate ?? getTodayIso()
+  );
+  const [pickupTime, setPickupTime] = useState(
+    () => initialDraft?.pickupTime ?? "09:00"
+  );
+  const [dueTime, setDueTime] = useState(
+    () => initialDraft?.dueTime ?? "10:00"
+  );
   const [isSubmittingRequest, setIsSubmittingRequest] = useState(false);
-  const requestKeyRef = useRef<string | null>(null);
+  const requestKeyRef = useRef<string | null>(
+    initialDraft?.idempotencyKey ?? null
+  );
+  const interruptedDraftRef = useRef<{
+    inFlight: boolean;
+    equipmentId?: string;
+    startDate?: string;
+    dueDate?: string;
+  } | null>(
+    initialDraft?.inFlight
+      ? {
+          inFlight: true,
+          equipmentId: initialDraft.formEquipmentId,
+          startDate: initialDraft.borrowDate,
+          dueDate: initialDraft.dueDate,
+        }
+      : null
+  );
   const letterInputRef = useRef<HTMLInputElement>(null);
 
   // Cancel Request busy state
@@ -794,8 +880,9 @@ export default function UniversityPortal({
         if (!cancelled) {
           if (handleSyncedAccountPayload(accData)) return;
           const loadedEq = data.equipment ?? [];
+          const loadedReqs = data.requests ?? [];
           setEquipment(loadedEq);
-          setRequests(data.requests ?? []);
+          setRequests(loadedReqs);
           if (data.facilityReservations) {
             setFacilityReservations(data.facilityReservations);
           }
@@ -805,6 +892,34 @@ export default function UniversityPortal({
           if (loadedEq.length > 0) {
             setFormCategory((prev) => prev || loadedEq[0].category);
             setFormEquipmentId((prev) => prev || loadedEq[0].id);
+          }
+
+          if (interruptedDraftRef.current?.inFlight) {
+            const interrupted = interruptedDraftRef.current;
+            interruptedDraftRef.current = null;
+            const alreadySaved = loadedReqs.some(
+              (r) =>
+                r.status === "Pending" &&
+                r.equipmentId === interrupted.equipmentId &&
+                r.startDate === interrupted.startDate &&
+                r.dueDate === interrupted.dueDate
+            );
+            if (alreadySaved) {
+              requestKeyRef.current = null;
+              setFormReason("");
+              setLetterFileName("");
+              setLetterFileUrl("");
+              setView("requests");
+              setToast({
+                type: "success",
+                text: "Your interrupted request was already completed and restored from the database.",
+              });
+            } else {
+              setToast({
+                type: "error",
+                text: "Previous transaction was interrupted before completing. Database state is unchanged — you can safely review and submit again.",
+              });
+            }
           }
         }
       } catch {
@@ -954,6 +1069,89 @@ export default function UniversityPortal({
 
   const isAccountLocked = accountRequest?.status === "Pending";
   const activeOrPendingCount = pendingRequests.length + borrowedRequests.length;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const isFormView =
+      view === "borrow-form" ||
+      view === "reserve-form" ||
+      view === "facility-form";
+    const draft: PersistedPortalDraft = isFormView
+      ? {
+          view,
+          profileTab,
+          formCategory,
+          formEquipmentId,
+          formReason,
+          borrowDate,
+          dueDate,
+          pickupTime,
+          dueTime,
+          letterFileName,
+          letterFileUrl:
+            letterFileUrl && letterFileUrl.length <= 1_800_000
+              ? letterFileUrl
+              : undefined,
+          idempotencyKey: requestKeyRef.current ?? undefined,
+          inFlight: isSubmittingRequest,
+        }
+      : {
+          view,
+          profileTab,
+        };
+    try {
+      window.sessionStorage.setItem(
+        getPortalDraftStorageKey(student.email),
+        JSON.stringify(draft)
+      );
+    } catch {
+      // Ignore storage quota errors for large attachments
+      try {
+        window.sessionStorage.setItem(
+          getPortalDraftStorageKey(student.email),
+          JSON.stringify({ ...draft, letterFileUrl: undefined })
+        );
+      } catch {
+        // Ignore
+      }
+    }
+  }, [
+    student.email,
+    view,
+    profileTab,
+    formCategory,
+    formEquipmentId,
+    formReason,
+    borrowDate,
+    dueDate,
+    pickupTime,
+    dueTime,
+    letterFileName,
+    letterFileUrl,
+    isSubmittingRequest,
+  ]);
+
+  useEffect(() => {
+    const hasActiveTx =
+      isSubmittingRequest ||
+      isSavingProfile ||
+      isChangingPassword ||
+      isDeactivating ||
+      Boolean(cancellingId);
+    if (!hasActiveTx) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [
+    isSubmittingRequest,
+    isSavingProfile,
+    isChangingPassword,
+    isDeactivating,
+    cancellingId,
+  ]);
 
   useEffect(() => {
     if (!toast) return;
@@ -1286,6 +1484,10 @@ export default function UniversityPortal({
       }
 
       requestKeyRef.current = null;
+      interruptedDraftRef.current = null;
+      setFormReason("");
+      setLetterFileName("");
+      setLetterFileUrl("");
       if (res.data.equipment) setEquipment(res.data.equipment);
       if (res.data.requests) setRequests(res.data.requests);
       if (res.data.facilityReservations) {

@@ -96,6 +96,8 @@ export async function PATCH(request: NextRequest) {
 
       const item = await getEquipmentById(reqItem.equipmentId);
       const isFacility = item?.category === "Campus Facilities";
+      let unitDeltaApplied = 0;
+
       if (item && prevStatus !== nextStatus) {
         if (prevStatus !== "Approved" && nextStatus === "Approved") {
           if (isFacility) {
@@ -126,10 +128,12 @@ export async function PATCH(request: NextRequest) {
           }
           if (!isFacility) {
             await adjustEquipmentUnits(item.id, -1);
+            unitDeltaApplied = -1;
           }
         } else if (prevStatus === "Approved" && nextStatus !== "Approved") {
           if (!isFacility) {
             await adjustEquipmentUnits(item.id, 1);
+            unitDeltaApplied = 1;
           }
         }
       }
@@ -152,9 +156,16 @@ export async function PATCH(request: NextRequest) {
         updateFields.decline_reason = declineReason;
       }
 
-      await updateRequest(reqItem.id, updateFields);
-      if (item && isFacility && prevStatus !== nextStatus) {
-        await syncFacilityUnits(item.id);
+      try {
+        await updateRequest(reqItem.id, updateFields);
+        if (item && isFacility && prevStatus !== nextStatus) {
+          await syncFacilityUnits(item.id);
+        }
+      } catch (stepErr) {
+        if (item && unitDeltaApplied !== 0) {
+          await adjustEquipmentUnits(item.id, -unitDeltaApplied).catch(() => {});
+        }
+        throw stepErr;
       }
 
       await recordAuditLog({
