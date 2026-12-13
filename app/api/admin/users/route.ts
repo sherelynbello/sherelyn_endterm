@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { requireEquipmentAdmin } from "@/lib/admin-session";
 import { withIdempotency } from "@/lib/idempotency";
 import {
   deletePendingRequestsByEmail,
@@ -20,11 +21,12 @@ interface UpdateMemberPayload {
   memberRole?: MemberRole;
   deactivationReasons?: string[];
   deactivationNote?: string;
-  adminName?: string;
-  adminEmail?: string;
 }
 
-export async function PATCH(request: Request) {
+export async function PATCH(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+
   const parsed = await readJsonBody<UpdateMemberPayload>(request);
   if ("error" in parsed) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -32,7 +34,7 @@ export async function PATCH(request: Request) {
 
   return withIdempotency(
     request,
-    "admin:user:update",
+    `admin:user:update:${session.admin.id}`,
     parsed.rawBody,
     async () => {
       const email = normalizeEmail(parsed.data.email ?? "");
@@ -105,8 +107,8 @@ export async function PATCH(request: Request) {
         };
       }
 
-      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
-      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const adminName = session.admin.fullName;
+      const adminEmail = session.admin.email;
 
       await recordAuditLog({
         actorName: adminName,

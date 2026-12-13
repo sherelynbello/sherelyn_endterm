@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { requireEquipmentAdmin } from "@/lib/admin-session";
 import { withIdempotency } from "@/lib/idempotency";
 import {
   adjustEquipmentUnits,
@@ -19,8 +20,6 @@ interface UpdateRequestStatusPayload {
   signedLetterFileName?: string;
   signedLetterFileUrl?: string;
   adminSignatureUrl?: string;
-  approvedBy?: string;
-  adminEmail?: string;
   declineReason?: string;
 }
 
@@ -31,7 +30,10 @@ const VALID_STATUSES: RequestStatus[] = [
   "Returned",
 ];
 
-export async function PATCH(request: Request) {
+export async function PATCH(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+
   const parsed = await readJsonBody<UpdateRequestStatusPayload>(request);
   if ("error" in parsed) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -39,7 +41,7 @@ export async function PATCH(request: Request) {
 
   return withIdempotency(
     request,
-    "admin:request:update",
+    `admin:request:update:${session.admin.id}`,
     parsed.rawBody,
     async () => {
       try {
@@ -54,8 +56,8 @@ export async function PATCH(request: Request) {
       const adminSignatureUrl = (
         parsed.data.adminSignatureUrl ?? ""
       ).trim();
-      const approvedBy = (parsed.data.approvedBy ?? "").trim();
-      const adminEmail = (parsed.data.adminEmail ?? "").trim();
+      const approvedBy = session.admin.fullName;
+      const adminEmail = session.admin.email;
       const declineReason = (parsed.data.declineReason ?? "").trim();
 
       if (!requestId || !nextStatus || !VALID_STATUSES.includes(nextStatus)) {
@@ -137,7 +139,7 @@ export async function PATCH(request: Request) {
       };
       if (nextStatus === "Approved" && !reqItem.approvedAt) {
         updateFields.approved_at = new Date().toISOString();
-        if (approvedBy) updateFields.approved_by_name = approvedBy;
+        updateFields.approved_by_name = approvedBy;
       }
       if (hasSignedUpload) {
         updateFields.signed_letter_file_name = signedLetterFileName;
@@ -156,8 +158,8 @@ export async function PATCH(request: Request) {
       }
 
       await recordAuditLog({
-        actorName: approvedBy || "Equipment Admin",
-        actorEmail: adminEmail || "admin@jdjs.edu",
+        actorName: approvedBy,
+        actorEmail: adminEmail,
         actorRole: "Admin",
         category: "Borrow",
         action:

@@ -5,6 +5,7 @@ import {
   formatDisplayName,
   getMemberByEmail,
   hasPendingAccountRequest,
+  listMembers,
   MEMBER_ROLES,
   MemberRole,
   normalizeEmail,
@@ -162,6 +163,28 @@ export async function POST(request: Request) {
           body: { error: `${email} is already in use by another account.` },
         };
       }
+    }
+
+    const idLabel =
+      memberRole === "Student"
+        ? "Student ID"
+        : memberRole === "Faculty"
+        ? "Faculty ID"
+        : "Staff ID";
+    const allMembers = await listMembers();
+    const duplicateIdOwner = allMembers.find(
+      (m) =>
+        m.email !== currentEmail &&
+        !m.deactivated &&
+        (m.memberId ?? "").trim() === memberId
+    );
+    if (duplicateIdOwner) {
+      return {
+        status: 409,
+        body: {
+          error: `This ${idLabel} (${memberId}) is already registered to another account.`,
+        },
+      };
     }
 
     const middleInitial = middleName

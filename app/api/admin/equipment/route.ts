@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { requireEquipmentAdmin } from "@/lib/admin-session";
 import { withIdempotency } from "@/lib/idempotency";
 import {
   createEquipmentItem,
@@ -24,8 +25,6 @@ interface CreateEquipmentPayload {
   totalUnits?: number;
   availableUnits?: number;
   imageUrl?: string | null;
-  adminName?: string;
-  adminEmail?: string;
 }
 
 interface UpdateEquipmentPayload extends CreateEquipmentPayload {
@@ -34,8 +33,6 @@ interface UpdateEquipmentPayload extends CreateEquipmentPayload {
 
 interface DeleteEquipmentPayload {
   id?: string;
-  adminName?: string;
-  adminEmail?: string;
 }
 
 const VALID_CONDITIONS: EquipmentCondition[] = [
@@ -44,7 +41,10 @@ const VALID_CONDITIONS: EquipmentCondition[] = [
   "Needs Repair",
 ];
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+
   const parsed = await readJsonBody<CreateEquipmentPayload>(request);
   if ("error" in parsed) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -52,7 +52,7 @@ export async function POST(request: Request) {
 
   return withIdempotency(
     request,
-    "admin:equipment:create",
+    `admin:equipment:create:${session.admin.id}`,
     parsed.rawBody,
     async () => {
       const name = (parsed.data.name ?? "").trim();
@@ -133,8 +133,8 @@ export async function POST(request: Request) {
         imageUrl,
       });
 
-      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
-      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const adminName = session.admin.fullName;
+      const adminEmail = session.admin.email;
       const isFacility = category === "Campus Facilities";
 
       await recordAuditLog({
@@ -160,7 +160,10 @@ export async function POST(request: Request) {
   );
 }
 
-export async function PATCH(request: Request) {
+export async function PATCH(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+
   const parsed = await readJsonBody<UpdateEquipmentPayload>(request);
   if ("error" in parsed) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -168,7 +171,7 @@ export async function PATCH(request: Request) {
 
   return withIdempotency(
     request,
-    "admin:equipment:update",
+    `admin:equipment:update:${session.admin.id}`,
     parsed.rawBody,
     async () => {
       try {
@@ -256,8 +259,8 @@ export async function PATCH(request: Request) {
         image_url: nextImageUrl,
       });
 
-      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
-      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const adminName = session.admin.fullName;
+      const adminEmail = session.admin.email;
       const isFacility = category === "Campus Facilities";
 
       await recordAuditLog({
@@ -289,7 +292,10 @@ export async function PATCH(request: Request) {
   );
 }
 
-export async function DELETE(request: Request) {
+export async function DELETE(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+
   const parsed = await readJsonBody<DeleteEquipmentPayload>(request);
   if ("error" in parsed) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -297,7 +303,7 @@ export async function DELETE(request: Request) {
 
   return withIdempotency(
     request,
-    "admin:equipment:delete",
+    `admin:equipment:delete:${session.admin.id}`,
     parsed.rawBody,
     async () => {
       try {
@@ -333,8 +339,8 @@ export async function DELETE(request: Request) {
       await deleteRequestsByEquipment(id);
       await deleteEquipmentItem(id);
 
-      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
-      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const adminName = session.admin.fullName;
+      const adminEmail = session.admin.email;
       const isFacility = existing.category === "Campus Facilities";
 
       await recordAuditLog({

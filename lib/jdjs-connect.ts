@@ -94,10 +94,6 @@ export function getJdjsBaseUrl(): string | null {
   return url || null;
 }
 
-export function getJdjsSiteKey(): string {
-  return (process.env.JDJS_SITE_KEY ?? "equipment").trim() || "equipment";
-}
-
 export function isSupabaseAdminSyncConfigured(): boolean {
   return Boolean(
     getJdjsBaseUrl() &&
@@ -106,12 +102,19 @@ export function isSupabaseAdminSyncConfigured(): boolean {
   );
 }
 
+const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedCatalog: { data: JdjsCatalog; expiresAt: number } | null = null;
+
 /**
  * Fetches published colleges and courses from JDJS `GET /api/public/catalog`,
  * falling back to the built-in catalog when `JDJS_BASE_URL` is not configured
  * or unavailable.
  */
 export async function fetchJdjsCatalog(): Promise<JdjsCatalog> {
+  if (cachedCatalog && cachedCatalog.expiresAt > Date.now()) {
+    return cachedCatalog.data;
+  }
+
   const baseUrl = getJdjsBaseUrl();
   if (!baseUrl) {
     return FALLBACK_CATALOG;
@@ -161,11 +164,16 @@ export async function fetchJdjsCatalog(): Promise<JdjsCatalog> {
       return FALLBACK_CATALOG;
     }
 
-    return {
+    const resolved: JdjsCatalog = {
       colleges: colleges.length > 0 ? colleges : FALLBACK_CATALOG.colleges,
       courses: courses.length > 0 ? courses : FALLBACK_CATALOG.courses,
       source: "jdjs",
     };
+    cachedCatalog = {
+      data: resolved,
+      expiresAt: Date.now() + CATALOG_CACHE_TTL_MS,
+    };
+    return resolved;
   } catch {
     return FALLBACK_CATALOG;
   }
@@ -177,174 +185,147 @@ export interface JdjsConnectedAdminSession {
   expiresIn: number;
 }
 
-/**
- * Signs an administrator in through the JDJS connected-site API:
- * `POST /api/connected-sites/<siteKey>/auth` with `{email, password}`.
- * `siteKey` is "equipment" for this Equipment Borrowing site.
- * Only `JDJS_BASE_URL` is required — JDJS holds its own Supabase keys.
- */
-export async function signInJdjsConnectedAdmin(
-  email: string,
-  password: string
-): Promise<
-  | { ok: true; session: JdjsConnectedAdminSession }
-  | { ok: false; status: number; code: string; error: string }
-> {
-  const baseUrl = getJdjsBaseUrl();
-  const siteKey = getJdjsSiteKey();
+export type JdjsAuthError = {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+};
 
-  if (!baseUrl) {
-    return {
-      ok: false,
-      status: 503,
-      code: "AUTH_UNAVAILABLE",
-      error: "JDJS portal URL is not configured (JDJS_BASE_URL).",
-    };
+const ADMIN_ENDPOINT = "/api/connected-sites/equipment/auth";
+const ADMIN_AUTH_MESSAGES: Record<string, string> = {
+  INVALID_SIGN_IN_REQUEST: "Enter a valid email and password.",
+  SIGN_IN_FAILED: "JDJS did not approve sign-in. Check your Equipment Borrowing account and password in JDJS.",
+  SIGN_IN_RATE_LIMITED: "Too many sign-in attempts. Wait before trying again.",
+  UNKNOWN_SITE: "JDJS does not recognize the Equipment Borrowing site.",
+  TOKEN_REQUIRED: "Sign in to the Admin Console.",
+  INVALID_TOKEN: "Your admin session has expired. Sign in again.",
+  SITE_ACCESS_DENIED: "This account has no active Equipment Borrowing admin access in JDJS.",
+  AUTH_UNAVAILABLE: "JDJS sign-in is temporarily unavailable. Try again shortly.",
+  SITE_ACCESS_UNAVAILABLE: "JDJS could not check Equipment Borrowing access. Try again shortly.",
+};
+
+function getEquipmentAdminUrl(): URL | null {
+  try {
+    const base = new URL(process.env.JDJS_BASE_URL?.trim() ?? "");
+    if (base.protocol === "https:" && !base.username && !base.password) {
+      return new URL(ADMIN_ENDPOINT, base.origin);
+    }
+  } catch {
+    // A missing or invalid origin must never receive administrator credentials.
+  }
+  return null;
+}
+
+function isEquipmentAdmin(admin: unknown): admin is ConnectedSiteAdmin {
+  if (!admin || typeof admin !== "object") return false;
+  const fields = admin as Partial<ConnectedSiteAdmin>;
+  return (
+    fields.site === "equipment" &&
+    fields.role === "admin" &&
+    typeof fields.id === "string" && fields.id.trim().length > 0 &&
+    typeof fields.displayName === "string" && fields.displayName.trim().length > 0
+  );
+}
+
+function jdjsAuthFailure(status: number, code: string): JdjsAuthError {
+  return {
+    ok: false,
+    status,
+    code,
+    error: Object.hasOwn(ADMIN_AUTH_MESSAGES, code)
+      ? ADMIN_AUTH_MESSAGES[code]
+      : "JDJS returned an unexpected response. Try again shortly.",
+  };
+}
+
+async function requestEquipmentAdmin(
+  options: RequestInit,
+  failureCode: "AUTH_UNAVAILABLE" | "SITE_ACCESS_UNAVAILABLE"
+) {
+  const url = getEquipmentAdminUrl();
+  if (!url) {
+    return jdjsAuthFailure(503, failureCode);
   }
 
   try {
-    const res = await fetch(
-      new URL(`/api/connected-sites/${siteKey}/auth`, baseUrl),
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({ email, password }),
-        cache: "no-store",
-        redirect: "error",
-        signal: AbortSignal.timeout(8000),
-      }
-    );
+    const response = await fetch(url, {
+      ...options,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+    const payload = (await response.json().catch(() => null)) as {
+      admin?: unknown;
+      accessToken?: unknown;
+      expiresIn?: unknown;
+      code?: unknown;
+    } | null;
 
-    const payload = (await res.json().catch(() => ({}))) as {
-      admin?: ConnectedSiteAdmin;
-      accessToken?: string;
-      expiresIn?: number;
-      error?: string;
-      code?: string;
-    };
-
-    if (res.status !== 200) {
-      return {
-        ok: false,
-        status: res.status,
-        code: payload.code ?? "SIGN_IN_FAILED",
-        error:
-          payload.error ??
-          "JDJS sign-in failed. Check the admin account email and password.",
-      };
+    if (response.status !== 200) {
+      const receivedCode = payload?.code;
+      const code = typeof receivedCode === "string" && Object.hasOwn(ADMIN_AUTH_MESSAGES, receivedCode)
+        ? receivedCode
+        : "UNEXPECTED_RESPONSE";
+      console.warn("JDJS Equipment admin request rejected", {
+        endpoint: url.origin + url.pathname,
+        status: response.status,
+        code,
+      });
+      const status = [400, 401, 403, 404, 413, 429, 503].includes(response.status)
+        ? response.status : 502;
+      return jdjsAuthFailure(status, code);
     }
 
-    const admin = payload.admin;
-    if (
-      !admin ||
-      admin.site !== siteKey ||
-      admin.role !== "admin" ||
-      typeof admin.id !== "string"
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SITE_ACCESS_DENIED",
-        error: "This account has no active admin access for this site.",
-      };
+    if (!isEquipmentAdmin(payload?.admin)) {
+      return jdjsAuthFailure(502, "UNEXPECTED_RESPONSE");
     }
 
     return {
-      ok: true,
-      session: {
-        admin,
-        accessToken: payload.accessToken ?? "",
-        expiresIn: payload.expiresIn ?? 3600,
-      },
+      ok: true as const,
+      admin: payload.admin,
+      accessToken: payload.accessToken,
+      expiresIn: payload.expiresIn,
     };
   } catch {
-    return {
-      ok: false,
-      status: 503,
-      code: "AUTH_UNAVAILABLE",
-      error: "Unable to reach the JDJS sign-in service.",
-    };
+    console.warn("JDJS Equipment admin request unavailable", {
+      endpoint: url.origin + url.pathname,
+      code: failureCode,
+    });
+    return jdjsAuthFailure(503, failureCode);
   }
 }
 
-/**
- * Verifies a JDJS user access token against
- * `GET /api/connected-sites/<siteKey>/auth` on the JDJS portal.
- */
+export async function signInJdjsConnectedAdmin(
+  email: string,
+  password: string
+): Promise<{ ok: true; session: JdjsConnectedAdminSession } | JdjsAuthError> {
+  const result = await requestEquipmentAdmin(
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ email, password }),
+    },
+    "AUTH_UNAVAILABLE"
+  );
+  if (!result.ok) return result;
+
+  const { admin, accessToken, expiresIn } = result;
+  if (
+    typeof accessToken !== "string" || !accessToken.trim() ||
+    typeof expiresIn !== "number" || !Number.isSafeInteger(expiresIn) || expiresIn <= 0
+  ) {
+    return jdjsAuthFailure(502, "UNEXPECTED_RESPONSE");
+  }
+  return { ok: true, session: { admin, accessToken, expiresIn } };
+}
+
 export async function verifyJdjsConnectedAdminToken(
   accessToken: string
-): Promise<
-  | { ok: true; admin: ConnectedSiteAdmin }
-  | { ok: false; status: number; code: string; error: string }
-> {
-  const baseUrl = getJdjsBaseUrl();
-  const siteKey = getJdjsSiteKey();
-
-  if (!baseUrl) {
-    return {
-      ok: false,
-      status: 503,
-      code: "AUTH_UNAVAILABLE",
-      error: "JDJS portal URL is not configured (JDJS_BASE_URL).",
-    };
-  }
-
-  try {
-    const verifyRes = await fetch(
-      new URL(`/api/connected-sites/${siteKey}/auth`, baseUrl),
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: "application/json",
-        },
-        cache: "no-store",
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
-      }
-    );
-
-    const payload = (await verifyRes.json().catch(() => ({}))) as {
-      admin?: ConnectedSiteAdmin;
-      error?: string;
-      code?: string;
-    };
-
-    if (verifyRes.status !== 200) {
-      return {
-        ok: false,
-        status: verifyRes.status,
-        code: payload.code ?? "SITE_ACCESS_DENIED",
-        error:
-          payload.error ??
-          "This account has no active admin access for this site.",
-      };
-    }
-
-    const admin = payload.admin;
-    if (
-      !admin ||
-      admin.site !== siteKey ||
-      admin.role !== "admin" ||
-      typeof admin.id !== "string"
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SITE_ACCESS_DENIED",
-        error: "This account has no active admin access for this site.",
-      };
-    }
-
-    return { ok: true, admin };
-  } catch {
-    return {
-      ok: false,
-      status: 503,
-      code: "SITE_ACCESS_UNAVAILABLE",
-      error: "Unable to verify connected-site administrator access.",
-    };
-  }
+): Promise<{ ok: true; admin: ConnectedSiteAdmin } | JdjsAuthError> {
+  const result = await requestEquipmentAdmin(
+    { headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" } },
+    "SITE_ACCESS_UNAVAILABLE"
+  );
+  return result.ok ? { ok: true, admin: result.admin } : result;
 }

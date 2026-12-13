@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { requireEquipmentAdmin } from "@/lib/admin-session";
 import { withIdempotency } from "@/lib/idempotency";
 import {
   AccountRequestStatus,
@@ -15,11 +16,12 @@ import { readJsonBody } from "@/lib/request-helpers";
 interface UpdateAccountRequestPayload {
   requestId?: string;
   status?: AccountRequestStatus;
-  adminName?: string;
-  adminEmail?: string;
 }
 
-export async function PATCH(request: Request) {
+export async function PATCH(request: NextRequest) {
+  const session = await requireEquipmentAdmin(request);
+  if (session.error) return session.error;
+
   const parsed = await readJsonBody<UpdateAccountRequestPayload>(request);
   if ("error" in parsed) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -27,7 +29,7 @@ export async function PATCH(request: Request) {
 
   return withIdempotency(
     request,
-    "admin:account-request:update",
+    `admin:account-request:update:${session.admin.id}`,
     parsed.rawBody,
     async () => {
       const requestId = (parsed.data.requestId ?? "").trim();
@@ -58,8 +60,8 @@ export async function PATCH(request: Request) {
         };
       }
 
-      const adminName = (parsed.data.adminName ?? "").trim() || "Equipment Admin";
-      const adminEmail = (parsed.data.adminEmail ?? "").trim() || "admin@jdjs.edu";
+      const adminName = session.admin.fullName;
+      const adminEmail = session.admin.email;
 
       await updateAccountRequestStatus(reqItem.id, nextStatus);
 

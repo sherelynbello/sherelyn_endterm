@@ -928,13 +928,20 @@ const SEED_EQUIPMENT: Array<
   { numericId: 91, name: "Pull-Up Resistance Bands", brandModel: "Heavy-Duty Gym Resistance Band Set", serialCode: "GY-905", category: "Gymnasium", storageLocation: "Gymnasium · Mobility Locker G2", condition: "Good", totalUnits: 14, availableUnits: 12 },
 ];
 
+let equipmentSeededOnce = false;
+
 async function ensureEquipmentSeeded(): Promise<void> {
+  if (equipmentSeededOnce) return;
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
   const { count, error } = await supabase
     .from("equipment")
     .select("id", { count: "exact", head: true });
-  if (error || (count ?? 0) > 0) return;
+  if (error) return;
+  if ((count ?? 0) > 0) {
+    equipmentSeededOnce = true;
+    return;
+  }
 
   const { error: insertError } = await supabase
     .from("equipment")

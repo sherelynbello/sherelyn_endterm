@@ -1,9 +1,8 @@
 "use client";
 
 import Image from "next/image";
-import { FormEvent, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import AdminPortal, { AdminProfile } from "@/components/AdminPortal";
-import { createIdempotencyKey, postIdempotent } from "@/lib/idempotent-fetch";
 
 interface StatusNotice {
   type: "error" | "success";
@@ -22,23 +21,32 @@ export default function AdminLanding() {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [authenticatedAdmin, setAuthenticatedAdmin] =
     useState<AdminProfile | null>(null);
-
-  const idempotencyKeyRef = useRef<string | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const inFlightRef = useRef(false);
 
-  function getOrCreateIdempotencyKey(): string {
-    if (!idempotencyKeyRef.current) {
-      idempotencyKeyRef.current = createIdempotencyKey();
+  useEffect(() => {
+    const controller = new AbortController();
+    async function restoreSession() {
+      try {
+        const response = await fetch("/api/admin/session", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const { admin } = (await response.json()) as { admin: AdminProfile };
+          if (!controller.signal.aborted) setAuthenticatedAdmin(admin);
+        }
+      } catch {
+        // The sign-in form remains available when session restoration fails.
+      } finally {
+        if (!controller.signal.aborted) setCheckingSession(false);
+      }
     }
-    return idempotencyKeyRef.current;
-  }
-
-  function rotateIdempotencyKey() {
-    idempotencyKeyRef.current = null;
-  }
+    void restoreSession();
+    return () => controller.abort();
+  }, []);
 
   function clearFieldError(fieldName: string) {
-    rotateIdempotencyKey();
     if (fieldErrors[fieldName]) {
       setFieldErrors((prev) => {
         const next = { ...prev };
@@ -55,8 +63,8 @@ export default function AdminLanding() {
     if (!EMAIL_PATTERN.test(email.trim())) {
       errors.email = "Enter a valid administrator email address.";
     }
-    if (password.length < 6) {
-      errors.password = "Password must be at least 6 characters.";
+    if (!password || new TextEncoder().encode(password).length > 72) {
+      errors.password = "Enter your JDJS Equipment Borrowing password (up to 72 bytes).";
     }
 
     setFieldErrors(errors);
@@ -65,51 +73,56 @@ export default function AdminLanding() {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (inFlightRef.current || !validateForm()) return;
+    if (checkingSession || inFlightRef.current || !validateForm()) return;
 
     inFlightRef.current = true;
     setIsSubmitting(true);
     setNotice(null);
 
     try {
-      const key = getOrCreateIdempotencyKey();
-      const res = await postIdempotent<{
-        message?: string;
-        error?: string;
-        admin?: AdminProfile;
-      }>("/api/admin/login", { email: email.trim(), password }, key);
-
-      if (!res.ok || !res.data.admin) {
+      const response = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+      const result = (await response.json()) as { error?: string; admin?: AdminProfile };
+      if (!response.ok || !result.admin) {
         setNotice({
           type: "error",
-          message: res.data.error ?? "Unable to sign in.",
+          message: result.error ?? "Unable to sign in.",
         });
-        rotateIdempotencyKey();
         return;
       }
 
-      setAuthenticatedAdmin(res.data.admin);
+      setPassword("");
+      setAuthenticatedAdmin(result.admin);
     } catch {
       setNotice({
         type: "error",
         message: "Network error. Please try again.",
       });
-      rotateIdempotencyKey();
     } finally {
       inFlightRef.current = false;
       setIsSubmitting(false);
     }
   }
 
-  function handleSignOut() {
-    setAuthenticatedAdmin(null);
-    setPassword("");
-    setNotice({
-      type: "success",
-      message: "Signed out of the Admin Console.",
-    });
-    rotateIdempotencyKey();
+  async function handleSignOut(): Promise<boolean> {
+    try {
+      const response = await fetch("/api/admin/session", { method: "DELETE" });
+      if (!response.ok) return false;
+      setAuthenticatedAdmin(null);
+      setNotice({ type: "success", message: "Signed out of the Admin Console." });
+      return true;
+    } catch {
+      return false;
+    }
   }
+
+  const handleSessionExpired = useCallback((message: string) => {
+    setAuthenticatedAdmin(null);
+    setNotice({ type: "error", message });
+  }, []);
 
   const inputBase =
     "w-full rounded-xl border bg-[#2c3347]/80 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-400 transition focus:outline-none focus:ring-2";
@@ -134,8 +147,14 @@ export default function AdminLanding() {
       </div>
 
       <main className="relative z-10 flex w-full justify-center">
-        {authenticatedAdmin ? (
-          <AdminPortal admin={authenticatedAdmin} onSignOut={handleSignOut} />
+        {checkingSession ? (
+          <p role="status" className="self-center text-sm text-white">Checking admin session…</p>
+        ) : authenticatedAdmin ? (
+          <AdminPortal
+            admin={authenticatedAdmin}
+            onSignOut={handleSignOut}
+            onSessionExpired={handleSessionExpired}
+          />
         ) : (
           <section
             aria-labelledby="admin-auth-title"

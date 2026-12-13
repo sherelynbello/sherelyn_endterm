@@ -60,7 +60,8 @@ type AdminView = "overview" | "requests" | "inventory" | "members" | "audit";
 
 interface AdminPortalProps {
   admin: AdminProfile;
-  onSignOut: () => void;
+  onSignOut: () => Promise<boolean>;
+  onSessionExpired: (message: string) => void;
 }
 
 interface OverviewResponse {
@@ -69,9 +70,24 @@ interface OverviewResponse {
   members?: AdminMemberRecord[];
   accountRequests?: AccountActionRequest[];
   auditLogs?: AuditLogEntry[];
+  catalogColleges?: string[];
+  catalogCourses?: Array<{ id: string; name: string; college: string | null }>;
+  catalogSource?: "jdjs" | "fallback";
   message?: string;
   error?: string;
 }
+
+const USER_UI_FACULTY_DEPARTMENTS = [
+  "College of Computer Studies",
+  "College of Engineering",
+  "College of Science",
+  "College of Education",
+  "College of Business & Accountancy",
+  "College of Arts & Humanities",
+  "Senior High School Faculty",
+  "Physical Education & Sports",
+  "Other Faculty Department",
+];
 
 const CONDITION_OPTIONS: { value: EquipmentCondition; label: string }[] = [
   { value: "Good", label: "Good" },
@@ -126,7 +142,7 @@ function conditionBadgeClass(condition: EquipmentCondition): string {
   }
 }
 
-export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
+export default function AdminPortal({ admin, onSignOut, onSessionExpired }: AdminPortalProps) {
   const [view, setView] = useState<AdminView>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -136,6 +152,10 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
   const [members, setMembers] = useState<AdminMemberRecord[]>([]);
   const [accountRequests, setAccountRequests] = useState<AccountActionRequest[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [catalogColleges, setCatalogColleges] = useState<string[]>([]);
+  const [catalogCourses, setCatalogCourses] = useState<
+    Array<{ id: string; name: string; college: string | null }>
+  >([]);
   const [auditSearch, setAuditSearch] = useState("");
   const [auditCategoryFilter, setAuditCategoryFilter] = useState<"All" | AuditLogCategory>("All");
   const [graphMode, setGraphMode] = useState<"weekly" | "category" | "repair">("weekly");
@@ -228,6 +248,20 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
 
   const applyOverviewData = useCallback(
     (data: OverviewResponse, activeView?: AdminView) => {
+      if (Array.isArray(data.catalogColleges) && data.catalogColleges.length > 0) {
+        setCatalogColleges((prev) =>
+          data.catalogSource === "jdjs" || prev.length === 0
+            ? data.catalogColleges!
+            : prev
+        );
+      }
+      if (Array.isArray(data.catalogCourses) && data.catalogCourses.length > 0) {
+        setCatalogCourses((prev) =>
+          data.catalogSource === "jdjs" || prev.length === 0
+            ? data.catalogCourses!
+            : prev
+        );
+      }
       if (data.equipment) {
         const nextEq = data.equipment;
         setEquipment(nextEq);
@@ -315,21 +349,87 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
     }
   }
 
-  const loadOverview = useCallback(async () => {
-    try {
-      const res = await fetch("/api/admin/overview", { cache: "no-store" });
-      if (!res.ok) throw new Error("Failed to fetch admin overview.");
-      const data = (await res.json()) as OverviewResponse;
-      applyOverviewData(data, view);
-    } catch {
-      setNotice({
-        type: "error",
-        message: "Unable to load admin overview data.",
-      });
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    const publicJdjsUrl = (process.env.NEXT_PUBLIC_JDJS_BASE_URL ?? "")
+      .trim()
+      .replace(/\/+$/, "");
+    if (!publicJdjsUrl) return;
+    let cancelled = false;
+    async function loadDirectCatalog() {
+      try {
+        const res = await fetch(`${publicJdjsUrl}/api/public/catalog`, {
+          headers: { Accept: "application/json" },
+          credentials: "omit",
+          cache: "no-store",
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          colleges?: string[];
+          courses?: Array<{ id: string; name: string; college: string | null }>;
+        };
+        if (!cancelled) {
+          if (Array.isArray(data.colleges) && data.colleges.length > 0) {
+            setCatalogColleges(data.colleges);
+          }
+          if (Array.isArray(data.courses) && data.courses.length > 0) {
+            setCatalogCourses(data.courses);
+          }
+        }
+      } catch {
+        // Keep server catalog when direct fetch is unavailable
+      }
     }
-  }, [applyOverviewData, view]);
+    void loadDirectCatalog();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const hasLoadedOverviewRef = useRef(false);
+  const viewRef = useRef(view);
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+
+  const loadOverview = useCallback(
+    async (options?: { silent?: boolean }) => {
+      try {
+        const res = await fetch("/api/admin/overview", { cache: "no-store" });
+        if (res.status === 401 || res.status === 403) {
+          const result = (await res.json().catch(() => null)) as { error?: string } | null;
+          onSessionExpired(result?.error ?? "Sign in to the Admin Console again.");
+          return;
+        }
+        if (!res.ok) {
+          const result = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(result?.error ?? "Unable to load admin overview data.");
+        }
+        const data = (await res.json()) as OverviewResponse;
+        hasLoadedOverviewRef.current = true;
+        applyOverviewData(data, viewRef.current);
+        setNotice((prev) =>
+          prev?.type === "error" &&
+          prev.message.toLowerCase().includes("overview")
+            ? null
+            : prev
+        );
+      } catch (err) {
+        if (!options?.silent && !hasLoadedOverviewRef.current) {
+          setNotice({
+            type: "error",
+            message:
+              err instanceof Error && err.message
+                ? err.message
+                : "Unable to load admin overview data.",
+          });
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [applyOverviewData, onSessionExpired]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -342,10 +442,10 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
 
     const syncIfVisible = () => {
       if (!cancelled && document.visibilityState === "visible") {
-        void loadOverview();
+        void loadOverview({ silent: true });
       }
     };
-    const interval = setInterval(syncIfVisible, 5000);
+    const interval = setInterval(syncIfVisible, 15000);
     window.addEventListener("focus", syncIfVisible);
     document.addEventListener("visibilitychange", syncIfVisible);
 
@@ -992,12 +1092,23 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
 
   const memberCourseOptions = useMemo(() => {
     const courses = new Set<string>();
+    for (const c of catalogCourses) {
+      const name = (c.name ?? "").trim();
+      if (name) courses.add(name);
+    }
+    for (const col of catalogColleges) {
+      const name = col.trim();
+      if (name) courses.add(name);
+    }
+    for (const dept of USER_UI_FACULTY_DEPARTMENTS) {
+      courses.add(dept);
+    }
     for (const m of members) {
       const c = (m.course ?? "").trim();
       if (c) courses.add(c);
     }
     return Array.from(courses).sort((a, b) => a.localeCompare(b));
-  }, [members]);
+  }, [members, catalogCourses, catalogColleges]);
 
   const filteredMembers = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
@@ -5272,9 +5383,11 @@ export default function AdminPortal({ admin, onSignOut }: AdminPortalProps) {
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   setLogoutConfirmOpen(false);
-                  onSignOut();
+                  if (!(await onSignOut())) {
+                    setNotice({ type: "error", message: "Unable to sign out. Try again shortly." });
+                  }
                 }}
                 className="cursor-pointer rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-rose-700"
               >

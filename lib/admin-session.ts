@@ -1,0 +1,204 @@
+import { createHash, randomBytes } from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
+import {
+  type ConnectedSiteAdmin,
+  type JdjsConnectedAdminSession,
+  verifyJdjsConnectedAdminToken,
+} from "@/lib/jdjs-connect";
+import { getSupabaseAdmin } from "@/lib/supabase";
+
+const COOKIE = "jdjs_equipment_session";
+const cookieOptions = {
+  httpOnly: true,
+  sameSite: "strict" as const,
+  secure: process.env.NODE_ENV === "production",
+  path: "/api/admin",
+};
+
+interface AdminSessionRecord {
+  admin_id: string;
+  email: string;
+  access_token: string;
+  created_at: string;
+  expires_at: string;
+}
+
+const globalForAdminSessions = globalThis as typeof globalThis & {
+  __jdjsEquipmentAdminSessions?: Map<string, AdminSessionRecord>;
+};
+
+function getFallbackSessionStore(): Map<string, AdminSessionRecord> {
+  if (!globalForAdminSessions.__jdjsEquipmentAdminSessions) {
+    globalForAdminSessions.__jdjsEquipmentAdminSessions = new Map();
+  }
+  return globalForAdminSessions.__jdjsEquipmentAdminSessions;
+}
+
+function purgeExpiredFallbackSessions(nowIso: string) {
+  const store = getFallbackSessionStore();
+  for (const [hash, rec] of store.entries()) {
+    if (rec.expires_at <= nowIso) {
+      store.delete(hash);
+    }
+  }
+}
+
+function hashSession(key: string) {
+  return createHash("sha256").update(key).digest("hex");
+}
+
+function getSessionHash(request: NextRequest) {
+  const key = request.cookies.get(COOKIE)?.value;
+  return key && /^[A-Za-z0-9_-]{43}$/.test(key) ? hashSession(key) : null;
+}
+
+export function adminResponse(body: unknown, status = 200) {
+  return NextResponse.json(body, {
+    status,
+    headers: { "Cache-Control": "private, no-store" },
+  });
+}
+
+function signInRequired() {
+  return adminResponse({
+    error: "Sign in to the Admin Console.",
+    code: "ADMIN_SIGN_IN_REQUIRED",
+  }, 401);
+}
+
+export function checkAdminOrigin(request: NextRequest) {
+  const origin = request.headers.get("origin");
+  return origin && origin !== request.nextUrl.origin
+    ? adminResponse({ error: "This request must come from the Admin Console." }, 403)
+    : null;
+}
+
+function adminProfile(admin: ConnectedSiteAdmin, email: string, createdAt: string) {
+  return {
+    id: admin.id,
+    fullName: admin.displayName,
+    email,
+    department: "Equipment Control Office",
+    adminId: admin.id.slice(0, 8).toUpperCase(),
+    contactNumber: "—",
+    roleTitle: "Equipment Borrowing Administrator",
+    createdAt,
+  };
+}
+
+export async function startAdminSession(
+  request: NextRequest,
+  session: JdjsConnectedAdminSession,
+  email: string
+) {
+  const key = randomBytes(32).toString("base64url");
+  const sessionHash = hashSession(key);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const maxAge = Math.min(session.expiresIn, 3600);
+  const expiresAt = new Date(now.getTime() + maxAge * 1000).toISOString();
+  const oldHash = getSessionHash(request);
+
+  const supabase = getSupabaseAdmin();
+  let storedInDb = false;
+  if (supabase) {
+    const { error } = await supabase.from("equipment_admin_sessions").insert({
+      session_hash: sessionHash,
+      admin_id: session.admin.id,
+      email,
+      access_token: session.accessToken,
+      expires_at: expiresAt,
+    });
+    if (!error) {
+      storedInDb = true;
+      const cleanup = supabase.from("equipment_admin_sessions").delete();
+      const { error: cleanupError } = await (oldHash
+        ? cleanup.or(`expires_at.lte.${nowIso},session_hash.eq.${oldHash}`)
+        : cleanup.lte("expires_at", nowIso));
+      if (cleanupError) {
+        console.warn("Equipment admin session cleanup failed", { code: cleanupError.code });
+      }
+    } else {
+      console.warn("Falling back to in-memory Equipment admin session", { code: error.code });
+    }
+  }
+
+  if (!storedInDb) {
+    const store = getFallbackSessionStore();
+    if (oldHash) store.delete(oldHash);
+    purgeExpiredFallbackSessions(nowIso);
+    store.set(sessionHash, {
+      admin_id: session.admin.id,
+      email,
+      access_token: session.accessToken,
+      created_at: nowIso,
+      expires_at: expiresAt,
+    });
+  }
+
+  const response = adminResponse({ admin: adminProfile(session.admin, email, nowIso) });
+  response.cookies.set(COOKIE, key, { ...cookieOptions, maxAge });
+  return response;
+}
+
+export async function requireEquipmentAdmin(request: NextRequest) {
+  const originError = request.method !== "GET" ? checkAdminOrigin(request) : null;
+  if (originError) return { error: originError };
+
+  const sessionHash = getSessionHash(request);
+  if (!sessionHash) return { error: signInRequired() };
+
+  const nowIso = new Date().toISOString();
+  let record: Omit<AdminSessionRecord, "expires_at"> | null = null;
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("equipment_admin_sessions")
+      .select("admin_id,email,access_token,created_at")
+      .eq("session_hash", sessionHash)
+      .gt("expires_at", nowIso)
+      .maybeSingle();
+    if (!error && data) {
+      record = data;
+    } else if (error) {
+      console.warn("Reading fallback Equipment admin session", { code: error.code });
+    }
+  }
+
+  if (!record) {
+    purgeExpiredFallbackSessions(nowIso);
+    const fb = getFallbackSessionStore().get(sessionHash);
+    if (fb && fb.expires_at > nowIso) {
+      record = fb;
+    }
+  }
+
+  if (!record) return { error: signInRequired() };
+
+  const verified = await verifyJdjsConnectedAdminToken(record.access_token);
+  if (!verified.ok) {
+    return { error: adminResponse({ error: verified.error, code: verified.code }, verified.status) };
+  }
+  if (verified.admin.id !== record.admin_id) return { error: signInRequired() };
+  return { admin: adminProfile(verified.admin, record.email, record.created_at) };
+}
+
+export async function endAdminSession(request: NextRequest) {
+  const originError = checkAdminOrigin(request);
+  if (originError) return originError;
+  const sessionHash = getSessionHash(request);
+  if (sessionHash) {
+    getFallbackSessionStore().delete(sessionHash);
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { error } = await supabase.from("equipment_admin_sessions")
+        .delete().eq("session_hash", sessionHash);
+      if (error) {
+        console.warn("Equipment admin session delete fallback", { code: error.code });
+      }
+    }
+  }
+  const response = adminResponse({ signedOut: true });
+  response.cookies.set(COOKIE, "", { ...cookieOptions, maxAge: 0 });
+  return response;
+}

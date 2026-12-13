@@ -589,35 +589,9 @@ export default function UniversityPortal({
       return false;
     }
 
-    async function loadData() {
+    async function loadCatalog() {
       try {
-        const [res, accRes, catRes] = await Promise.all([
-          fetch(
-            `/api/equipment/borrow?email=${encodeURIComponent(student.email)}`,
-            { cache: "no-store" }
-          ),
-          fetch(
-            `/api/auth/deactivate?email=${encodeURIComponent(student.email)}`,
-            { cache: "no-store" }
-          ),
-          fetch("/api/catalog", { cache: "no-store" }),
-        ]);
-        const data = (await res.json()) as {
-          equipment?: EquipmentItem[];
-          requests?: EquipmentRequestItem[];
-          facilityReservations?: Record<
-            string,
-            { startDate: string; dueDate: string; dueTime?: string }
-          >;
-          facilityBookings?: Record<string, FacilityBookingSlot[]>;
-        };
-        const accData = accRes.ok
-          ? ((await accRes.json()) as {
-              accountRequest?: AccountActionRequest | null;
-              accountStatus?: "active" | "deactivated" | "deleted";
-              student?: StudentProfile | null;
-            })
-          : { accountRequest: null };
+        const catRes = await fetch("/api/catalog", { cache: "no-store" });
         const catData = catRes.ok
           ? ((await catRes.json()) as {
               colleges?: string[];
@@ -643,6 +617,7 @@ export default function UniversityPortal({
               headers: { Accept: "application/json" },
               credentials: "omit",
               cache: "no-store",
+              signal: AbortSignal.timeout(3000),
             });
             if (directRes.ok) {
               const directData = (await directRes.json()) as {
@@ -668,16 +643,52 @@ export default function UniversityPortal({
         }
 
         if (!cancelled) {
-          if (handleSyncedAccountPayload(accData)) return;
-          const loadedEq = data.equipment ?? [];
-          setEquipment(loadedEq);
-          setRequests(data.requests ?? []);
           if (resolvedColleges.length > 0) {
             setCatalogColleges(resolvedColleges);
           }
           if (resolvedCourses.length > 0) {
             setCatalogCourses(resolvedCourses);
           }
+        }
+      } catch {
+        // Keep built-in fallback options if catalog fetch fails
+      }
+    }
+
+    async function loadData() {
+      try {
+        const [res, accRes] = await Promise.all([
+          fetch(
+            `/api/equipment/borrow?email=${encodeURIComponent(student.email)}`,
+            { cache: "no-store" }
+          ),
+          fetch(
+            `/api/auth/deactivate?email=${encodeURIComponent(student.email)}`,
+            { cache: "no-store" }
+          ),
+        ]);
+        const data = (await res.json()) as {
+          equipment?: EquipmentItem[];
+          requests?: EquipmentRequestItem[];
+          facilityReservations?: Record<
+            string,
+            { startDate: string; dueDate: string; dueTime?: string }
+          >;
+          facilityBookings?: Record<string, FacilityBookingSlot[]>;
+        };
+        const accData = accRes.ok
+          ? ((await accRes.json()) as {
+              accountRequest?: AccountActionRequest | null;
+              accountStatus?: "active" | "deactivated" | "deleted";
+              student?: StudentProfile | null;
+            })
+          : { accountRequest: null };
+
+        if (!cancelled) {
+          if (handleSyncedAccountPayload(accData)) return;
+          const loadedEq = data.equipment ?? [];
+          setEquipment(loadedEq);
+          setRequests(data.requests ?? []);
           if (data.facilityReservations) {
             setFacilityReservations(data.facilityReservations);
           }
@@ -701,7 +712,8 @@ export default function UniversityPortal({
       }
     }
 
-    loadData();
+    void loadCatalog();
+    void loadData();
 
     async function syncEquipmentAndRequests() {
       if (cancelled || document.visibilityState !== "visible") return;
@@ -1324,9 +1336,15 @@ export default function UniversityPortal({
       );
 
       if (!res.ok || !res.data.student) {
+        const errMsg = res.data.error ?? "Could not save profile changes.";
+        if (/(student id|faculty id|staff id)/i.test(errMsg)) {
+          const nextErrors = { memberId: errMsg };
+          setProfileErrors((prev) => ({ ...prev, ...nextErrors }));
+          scrollToFirstError(nextErrors, PROFILE_FIELD_IDS);
+        }
         setToast({
           type: "error",
-          text: res.data.error ?? "Could not save profile changes.",
+          text: errMsg,
         });
         return false;
       }
@@ -2235,7 +2253,7 @@ export default function UniversityPortal({
             </div>
           )}
 
-          {isLoading ? (
+          {isLoading && view !== "profile" ? (
             <div className="flex h-64 items-center justify-center text-sm text-slate-500">
               Loading JDJS Equipment Borrowing System...
             </div>
@@ -4543,50 +4561,7 @@ export default function UniversityPortal({
                           )}
                         </div>
 
-                        {memberRole === "Faculty" ? (
-                          <div>
-                            <CustomDropdown
-                              id="member-course"
-                              label="Faculty Department / College *"
-                              placeholder="Choose Faculty Department"
-                              value={course}
-                              hasError={Boolean(profileErrors.course)}
-                              onChange={(val) => {
-                                setCourse(val);
-                                setProfileErrors((prev) => ({
-                                  ...prev,
-                                  course: "",
-                                }));
-                                profileKeyRef.current = null;
-                              }}
-                              options={
-                                catalogColleges.length > 0
-                                  ? [
-                                      ...catalogColleges.map((c) => ({
-                                        value: c,
-                                        label: c,
-                                      })),
-                                      ...(catalogColleges.includes(
-                                        "Other Faculty Department"
-                                      )
-                                        ? []
-                                        : [
-                                            {
-                                              value: "Other Faculty Department",
-                                              label: "Other Faculty Department",
-                                            },
-                                          ]),
-                                    ]
-                                  : FACULTY_DEPARTMENT_OPTIONS
-                              }
-                            />
-                            {profileErrors.course && (
-                              <p className="mt-1 text-xs font-medium text-rose-600">
-                                {profileErrors.course}
-                              </p>
-                            )}
-                          </div>
-                        ) : memberRole === "Staff" ? (
+                        {memberRole === "Staff" ? (
                           <div>
                             <label
                               htmlFor="member-course"
@@ -4627,8 +4602,16 @@ export default function UniversityPortal({
                               <>
                                 <CustomDropdown
                                   id="member-course"
-                                  label="Course / Program *"
-                                  placeholder="Choose Course / Program"
+                                  label={
+                                    memberRole === "Faculty"
+                                      ? "Faculty Department / College *"
+                                      : "Course / Program *"
+                                  }
+                                  placeholder={
+                                    memberRole === "Faculty"
+                                      ? "Choose Faculty Department / Program"
+                                      : "Choose Course / Program"
+                                  }
                                   value={
                                     customCourseMode ||
                                     (course.trim() !== "" &&
@@ -4680,7 +4663,11 @@ export default function UniversityPortal({
                                   <input
                                     type="text"
                                     required
-                                    placeholder="Enter your Course / Program"
+                                    placeholder={
+                                      memberRole === "Faculty"
+                                        ? "Enter your Faculty Department / Program"
+                                        : "Enter your Course / Program"
+                                    }
                                     value={course}
                                     onChange={(e) => {
                                       setCourse(
