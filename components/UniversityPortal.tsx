@@ -4955,7 +4955,9 @@ export default function UniversityPortal({
                             required
                             value={firstName}
                             onChange={(e) => {
-                              setFirstName(e.target.value.replace(/\d/g, ""));
+                              setFirstName(
+                                e.target.value.replace(/\d/g, "").toUpperCase()
+                              );
                               setProfileErrors((prev) => ({
                                 ...prev,
                                 firstName: "",
@@ -4987,7 +4989,9 @@ export default function UniversityPortal({
                             required
                             value={lastName}
                             onChange={(e) => {
-                              setLastName(e.target.value.replace(/\d/g, ""));
+                              setLastName(
+                                e.target.value.replace(/\d/g, "").toUpperCase()
+                              );
                               setProfileErrors((prev) => ({
                                 ...prev,
                                 lastName: "",
@@ -5016,9 +5020,11 @@ export default function UniversityPortal({
                           </label>
                           <input
                             value={middleName}
-                            placeholder="e.g. Mendoza"
+                            placeholder="e.g. MENDOZA"
                             onChange={(e) => {
-                              setMiddleName(e.target.value.replace(/\d/g, ""));
+                              setMiddleName(
+                                e.target.value.replace(/\d/g, "").toUpperCase()
+                              );
                               profileKeyRef.current = null;
                             }}
                             className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-800 focus:border-[#dca03a] focus:outline-none"

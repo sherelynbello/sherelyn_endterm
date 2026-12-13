@@ -1,6 +1,6 @@
 "use client";
 
-import { type KeyboardEvent, useState } from "react";
+import { useState } from "react";
 import { getPasswordStrength } from "@/lib/password";
 
 interface PasswordFieldProps {
@@ -35,12 +35,7 @@ export default function PasswordField({
   showStrength = false,
 }: PasswordFieldProps) {
   const [visible, setVisible] = useState(false);
-  const [capsLockOn, setCapsLockOn] = useState(false);
   const isDark = theme === "dark";
-
-  function syncCapsLock(event: KeyboardEvent<HTMLInputElement>) {
-    setCapsLockOn(event.getModifierState("CapsLock"));
-  }
   const strength = showStrength && value.length > 0 ? getPasswordStrength(value) : null;
 
   const strengthColor =
@@ -92,9 +87,6 @@ export default function PasswordField({
           placeholder={placeholder}
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          onKeyDown={syncCapsLock}
-          onKeyUp={syncCapsLock}
-          onBlur={() => setCapsLockOn(false)}
           aria-invalid={Boolean(error)}
           className={`w-full rounded-xl border py-2.5 pr-11 pl-3.5 text-sm transition focus:outline-none ${
             isDark
@@ -157,21 +149,6 @@ export default function PasswordField({
           )}
         </button>
       </div>
-
-      {capsLockOn && (
-        <p
-          role="status"
-          aria-live="polite"
-          className={`mt-1.5 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
-            isDark
-              ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-              : "border-amber-200 bg-amber-50 text-amber-800"
-          }`}
-        >
-          <span aria-hidden="true">⇪</span>
-          <span>Caps Lock is on</span>
-        </p>
-      )}
 
       {strength && (
         <div className="mt-1.5 space-y-1">

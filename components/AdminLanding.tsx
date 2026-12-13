@@ -15,7 +15,6 @@ export default function AdminLanding() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [capsLockOn, setCapsLockOn] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [notice, setNotice] = useState<StatusNotice | null>(null);
@@ -232,13 +231,6 @@ export default function AdminLanding() {
                     autoComplete="new-password"
                     readOnly
                     onFocus={(e) => e.currentTarget.removeAttribute("readonly")}
-                    onKeyDown={(e) =>
-                      setCapsLockOn(e.getModifierState("CapsLock"))
-                    }
-                    onKeyUp={(e) =>
-                      setCapsLockOn(e.getModifierState("CapsLock"))
-                    }
-                    onBlur={() => setCapsLockOn(false)}
                     value={password}
                     onChange={(e) => {
                       setPassword(e.target.value);
@@ -294,16 +286,6 @@ export default function AdminLanding() {
                     )}
                   </button>
                 </div>
-                {capsLockOn && (
-                  <p
-                    role="status"
-                    aria-live="polite"
-                    className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200"
-                  >
-                    <span aria-hidden="true">⇪</span>
-                    <span>Caps Lock is on</span>
-                  </p>
-                )}
                 {fieldErrors.password && (
                   <p className="mt-1 text-xs text-rose-300">
                     {fieldErrors.password}

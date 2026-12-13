@@ -826,13 +826,13 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                         name="lastName"
                         type="text"
                         autoComplete="family-name"
-                        placeholder="e.g. Dela Cruz"
+                        placeholder="e.g. DELA CRUZ"
                         value={lastName}
                         onChange={(e) =>
                           updateField(
                             setLastName,
                             "lastName",
-                            e.target.value.replace(/\d/g, "")
+                            e.target.value.replace(/\d/g, "").toUpperCase()
                           )
                         }
                         aria-invalid={Boolean(fieldErrors.lastName)}
@@ -859,13 +859,13 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                         name="firstName"
                         type="text"
                         autoComplete="given-name"
-                        placeholder="e.g. Juan"
+                        placeholder="e.g. JUAN"
                         value={firstName}
                         onChange={(e) =>
                           updateField(
                             setFirstName,
                             "firstName",
-                            e.target.value.replace(/\d/g, "")
+                            e.target.value.replace(/\d/g, "").toUpperCase()
                           )
                         }
                         aria-invalid={Boolean(fieldErrors.firstName)}
@@ -892,13 +892,13 @@ const LANDING_FIELD_IDS: Record<string, string> = {
                         name="middleName"
                         type="text"
                         autoComplete="additional-name"
-                        placeholder="e.g. Mendoza"
+                        placeholder="e.g. MENDOZA"
                         value={middleName}
                         onChange={(e) =>
                           updateField(
                             setMiddleName,
                             "middleName",
-                            e.target.value.replace(/\d/g, "")
+                            e.target.value.replace(/\d/g, "").toUpperCase()
                           )
                         }
                         className={`${inputBase} ${inputNormal}`}
