@@ -1,4 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   type ConnectedSiteAdmin,
@@ -8,12 +13,81 @@ import {
 import { getSupabaseAdmin } from "@/lib/supabase";
 
 const COOKIE = "jdjs_equipment_session";
-const cookieOptions = {
-  httpOnly: true,
-  sameSite: "strict" as const,
-  secure: process.env.NODE_ENV === "production",
-  path: "/api/admin",
-};
+const SEALED_PREFIX = "sealed.";
+
+function isHttpsRequest(request: NextRequest): boolean {
+  const forwardedProto = request.headers.get("x-forwarded-proto");
+  if (forwardedProto) {
+    return forwardedProto.split(",")[0]?.trim() === "https";
+  }
+  return request.nextUrl.protocol === "https:";
+}
+
+function getCookieOptions(request: NextRequest) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: isHttpsRequest(request),
+    path: "/api/admin",
+  };
+}
+
+function getSessionEncryptionKey(): Buffer {
+  const secret =
+    process.env.ADMIN_SESSION_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    "jdjs-equipment-admin-fallback-secret";
+  return createHash("sha256").update(`jdjs-admin-session:${secret}`).digest();
+}
+
+function sealSessionRecord(record: AdminSessionRecord): string {
+  const key = getSessionEncryptionKey();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(record), "utf8");
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${SEALED_PREFIX}${iv.toString("base64url")}.${tag.toString(
+    "base64url"
+  )}.${encrypted.toString("base64url")}`;
+}
+
+function unsealSessionRecord(token: string): AdminSessionRecord | null {
+  if (!token.startsWith(SEALED_PREFIX)) return null;
+  const parts = token.slice(SEALED_PREFIX.length).split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    const encrypted = Buffer.from(dataB64, "base64url");
+    const decipher = createDecipheriv(
+      "aes-256-gcm",
+      getSessionEncryptionKey(),
+      iv
+    );
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(encrypted),
+      decipher.final(),
+    ]);
+    const parsed = JSON.parse(decrypted.toString("utf8")) as AdminSessionRecord;
+    if (
+      !parsed ||
+      typeof parsed.admin_id !== "string" ||
+      typeof parsed.email !== "string" ||
+      typeof parsed.access_token !== "string" ||
+      typeof parsed.created_at !== "string" ||
+      typeof parsed.expires_at !== "string"
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 interface AdminSessionRecord {
   admin_id: string;
@@ -123,21 +197,27 @@ export async function startAdminSession(
     }
   }
 
+  let cookieValue = key;
   if (!storedInDb) {
-    const store = getFallbackSessionStore();
-    if (oldHash) store.delete(oldHash);
-    purgeExpiredFallbackSessions(nowIso);
-    store.set(sessionHash, {
+    const fallbackRecord: AdminSessionRecord = {
       admin_id: session.admin.id,
       email,
       access_token: session.accessToken,
       created_at: nowIso,
       expires_at: expiresAt,
-    });
+    };
+    const store = getFallbackSessionStore();
+    if (oldHash) store.delete(oldHash);
+    purgeExpiredFallbackSessions(nowIso);
+    store.set(sessionHash, fallbackRecord);
+    cookieValue = sealSessionRecord(fallbackRecord);
   }
 
   const response = adminResponse({ admin: adminProfile(session.admin, email, nowIso) });
-  response.cookies.set(COOKIE, key, { ...cookieOptions, maxAge });
+  response.cookies.set(COOKIE, cookieValue, {
+    ...getCookieOptions(request),
+    maxAge,
+  });
   return response;
 }
 
@@ -145,31 +225,42 @@ export async function requireEquipmentAdmin(request: NextRequest) {
   const originError = request.method !== "GET" ? checkAdminOrigin(request) : null;
   if (originError) return { error: originError };
 
-  const sessionHash = getSessionHash(request);
-  if (!sessionHash) return { error: signInRequired() };
+  const rawCookie = request.cookies.get(COOKIE)?.value;
+  if (!rawCookie) return { error: signInRequired() };
 
   const nowIso = new Date().toISOString();
   let record: Omit<AdminSessionRecord, "expires_at"> | null = null;
-  const supabase = getSupabaseAdmin();
-  if (supabase) {
-    const { data, error } = await supabase
-      .from("equipment_admin_sessions")
-      .select("admin_id,email,access_token,created_at")
-      .eq("session_hash", sessionHash)
-      .gt("expires_at", nowIso)
-      .maybeSingle();
-    if (!error && data) {
-      record = data;
-    } else if (error) {
-      console.warn("Reading fallback Equipment admin session", { code: error.code });
-    }
-  }
 
-  if (!record) {
-    purgeExpiredFallbackSessions(nowIso);
-    const fb = getFallbackSessionStore().get(sessionHash);
-    if (fb && fb.expires_at > nowIso) {
-      record = fb;
+  if (rawCookie.startsWith(SEALED_PREFIX)) {
+    const unsealed = unsealSessionRecord(rawCookie);
+    if (unsealed && unsealed.expires_at > nowIso) {
+      record = unsealed;
+    }
+  } else {
+    const sessionHash = getSessionHash(request);
+    if (!sessionHash) return { error: signInRequired() };
+
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("equipment_admin_sessions")
+        .select("admin_id,email,access_token,created_at")
+        .eq("session_hash", sessionHash)
+        .gt("expires_at", nowIso)
+        .maybeSingle();
+      if (!error && data) {
+        record = data;
+      } else if (error) {
+        console.warn("Reading fallback Equipment admin session", { code: error.code });
+      }
+    }
+
+    if (!record) {
+      purgeExpiredFallbackSessions(nowIso);
+      const fb = getFallbackSessionStore().get(sessionHash);
+      if (fb && fb.expires_at > nowIso) {
+        record = fb;
+      }
     }
   }
 
@@ -199,6 +290,6 @@ export async function endAdminSession(request: NextRequest) {
     }
   }
   const response = adminResponse({ signedOut: true });
-  response.cookies.set(COOKIE, "", { ...cookieOptions, maxAge: 0 });
+  response.cookies.set(COOKIE, "", { ...getCookieOptions(request), maxAge: 0 });
   return response;
 }
