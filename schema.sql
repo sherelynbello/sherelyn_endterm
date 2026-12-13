@@ -165,7 +165,9 @@ create table if not exists public.equipment_requests (
   signed_letter_file_url  text,
   admin_signature_url     text,
   approved_by             text,
+  approved_by_name        text,
   approved_at             timestamptz,
+  decline_reason          text,
   start_date              date,
   due_date                date,
   pickup_time             text,
@@ -257,6 +259,15 @@ alter table public.equipment          enable row level security;
 alter table public.equipment_requests enable row level security;
 alter table public.account_requests   enable row level security;
 alter table public.audit_logs         enable row level security;
+
+grant select, insert, update, delete on table
+  public.members, public.pending_signups, public.password_resets,
+  public.equipment, public.equipment_requests, public.account_requests
+  to service_role;
+grant select, insert on table public.admins, public.audit_logs to service_role;
+grant usage on sequence public.request_seq, public.account_request_seq to service_role;
+grant execute on function public.next_request_number(), public.next_account_request_number()
+  to service_role;
 
 -- Members: read own profile
 create policy "members read own row"
