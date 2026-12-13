@@ -162,7 +162,12 @@ export async function POST(request: Request) {
       if (!startDate || !dueDate) {
         return {
           status: 400,
-          body: { error: "Borrow/pickup date and due date are required." },
+          body: {
+            error:
+              type === "Request"
+                ? "Facility start date and end date are required."
+                : "Borrow/pickup date and return/due date are required.",
+          },
         };
       }
 
@@ -170,25 +175,87 @@ export async function POST(request: Request) {
       const todayIso = `${now.getFullYear()}-${String(
         now.getMonth() + 1
       ).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      const nowMins = now.getHours() * 60 + now.getMinutes();
 
       if (startDate < todayIso) {
         return {
           status: 400,
-          body: { error: "Request date cannot be in the past." },
+          body: { error: "Start / request date cannot be in the past." },
         };
       }
 
       if (dueDate < startDate) {
         return {
           status: 400,
-          body: { error: "Due date cannot be earlier than the borrow/pickup date." },
+          body: {
+            error:
+              type === "Request"
+                ? "End date cannot be earlier than the start date."
+                : "Return / due date cannot be earlier than the borrow / pickup date.",
+          },
         };
       }
 
-      if (type === "Reserve" && (!pickupTime || !dueTime)) {
+      if (!pickupTime || !dueTime) {
         return {
           status: 400,
-          body: { error: "Pickup time and due time are required for reservations." },
+          body: {
+            error:
+              type === "Request"
+                ? "Start time and end time are required for facility requests."
+                : type === "Reserve"
+                ? "Pickup time and return / due time are required for reservations."
+                : "Borrow time and return / due time are required.",
+          },
+        };
+      }
+
+      const timeRegex = /^([01]\d|2[0-3]):([0-5]\d)$/;
+      const startMatch = pickupTime.match(timeRegex);
+      const dueMatch = dueTime.match(timeRegex);
+      if (!startMatch || !dueMatch) {
+        return {
+          status: 400,
+          body: { error: "Please enter valid start and end times." },
+        };
+      }
+
+      const pickupMins = Number(startMatch[1]) * 60 + Number(startMatch[2]);
+      const dueMins = Number(dueMatch[1]) * 60 + Number(dueMatch[2]);
+
+      if (startDate === todayIso && pickupMins + 2 < nowMins) {
+        return {
+          status: 400,
+          body: {
+            error:
+              type === "Request"
+                ? "Facility start time cannot be in the past. Please choose a present or upcoming time."
+                : "Borrow / pickup time cannot be in the past. Please choose a present or upcoming time.",
+          },
+        };
+      }
+
+      if (dueDate === todayIso && dueMins <= nowMins) {
+        return {
+          status: 400,
+          body: {
+            error:
+              type === "Request"
+                ? "Facility end time must be a present or future time, not in the past."
+                : "Return / due time must be a present or future time, not in the past.",
+          },
+        };
+      }
+
+      if (dueDate === startDate && dueMins <= pickupMins) {
+        return {
+          status: 400,
+          body: {
+            error:
+              type === "Request"
+                ? "Facility end time must be later than the start time."
+                : "Return / due time must be later than the borrow / pickup time.",
+          },
         };
       }
 

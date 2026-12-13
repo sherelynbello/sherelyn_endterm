@@ -387,6 +387,7 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
   }, []);
 
   const hasLoadedOverviewRef = useRef(false);
+  const [hasLoadedOverview, setHasLoadedOverview] = useState(false);
   const viewRef = useRef(view);
   useEffect(() => {
     viewRef.current = view;
@@ -394,39 +395,49 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
 
   const loadOverview = useCallback(
     async (options?: { silent?: boolean }) => {
-      try {
-        const res = await fetch("/api/admin/overview", { cache: "no-store" });
-        if (res.status === 401 || res.status === 403) {
-          const result = (await res.json().catch(() => null)) as { error?: string } | null;
-          onSessionExpired(result?.error ?? "Sign in to the Admin Console again.");
+      const maxAttempts = !hasLoadedOverviewRef.current && !options?.silent ? 3 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          const res = await fetch("/api/admin/overview", { cache: "no-store" });
+          if (res.status === 401 || res.status === 403) {
+            const result = (await res.json().catch(() => null)) as { error?: string } | null;
+            onSessionExpired(result?.error ?? "Sign in to the Admin Console again.");
+            setLoading(false);
+            return;
+          }
+          if (!res.ok) {
+            const result = (await res.json().catch(() => null)) as { error?: string } | null;
+            throw new Error(result?.error ?? "Unable to load admin overview data.");
+          }
+          const data = (await res.json()) as OverviewResponse;
+          hasLoadedOverviewRef.current = true;
+          setHasLoadedOverview(true);
+          applyOverviewData(data, viewRef.current);
+          setNotice((prev) =>
+            prev?.type === "error" &&
+            prev.message.toLowerCase().includes("overview")
+              ? null
+              : prev
+          );
+          setLoading(false);
           return;
+        } catch (err) {
+          if (attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            continue;
+          }
+          if (!options?.silent && !hasLoadedOverviewRef.current) {
+            setNotice({
+              type: "error",
+              message:
+                err instanceof Error && err.message
+                  ? err.message
+                  : "Unable to load admin overview data.",
+            });
+          }
         }
-        if (!res.ok) {
-          const result = (await res.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(result?.error ?? "Unable to load admin overview data.");
-        }
-        const data = (await res.json()) as OverviewResponse;
-        hasLoadedOverviewRef.current = true;
-        applyOverviewData(data, viewRef.current);
-        setNotice((prev) =>
-          prev?.type === "error" &&
-          prev.message.toLowerCase().includes("overview")
-            ? null
-            : prev
-        );
-      } catch (err) {
-        if (!options?.silent && !hasLoadedOverviewRef.current) {
-          setNotice({
-            type: "error",
-            message:
-              err instanceof Error && err.message
-                ? err.message
-                : "Unable to load admin overview data.",
-          });
-        }
-      } finally {
-        setLoading(false);
       }
+      setLoading(false);
     },
     [applyOverviewData, onSessionExpired]
   );
@@ -459,6 +470,7 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
 
   useEffect(() => {
     if (!notice) return;
+    if (notice.type === "error" && !hasLoadedOverviewRef.current) return;
     const timer = setTimeout(() => {
       setNotice(null);
     }, 5000);
@@ -1427,13 +1439,27 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
               }`}
             >
               <span>{notice.message}</span>
-              <button
-                type="button"
-                onClick={() => setNotice(null)}
-                className="ml-4 cursor-pointer text-xs font-semibold opacity-70 hover:opacity-100"
-              >
-                Dismiss
-              </button>
+              <div className="ml-4 flex shrink-0 items-center gap-3">
+                {notice.type === "error" && !hasLoadedOverview && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoading(true);
+                      void loadOverview();
+                    }}
+                    className="cursor-pointer rounded-lg bg-rose-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-800"
+                  >
+                    Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setNotice(null)}
+                  className="cursor-pointer text-xs font-semibold opacity-70 hover:opacity-100"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -2635,7 +2661,7 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                             <img
                               src={getRequestPhotoUrl(req)}
                               alt={req.equipmentName}
-                              className="h-14 w-20 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
+                              className="h-16 w-20 shrink-0 rounded-xl bg-slate-50 p-1 object-contain ring-1 ring-slate-200"
                             />
                             <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
@@ -2675,7 +2701,22 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                 {req.dueDate}
                               </span>
                               {req.pickupTime && req.dueTime
-                                ? ` (${req.pickupTime} – ${req.dueTime})`
+                                ? ` (${(() => {
+                                    const fmt = (hm: string) => {
+                                      const m = hm
+                                        .trim()
+                                        .match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+                                      if (!m) return hm;
+                                      const h24 = Number(m[1]);
+                                      const h12 = h24 % 12 || 12;
+                                      return `${h12}:${m[2]} ${
+                                        h24 >= 12 ? "PM" : "AM"
+                                      }`;
+                                    };
+                                    return `${fmt(req.pickupTime)} – ${fmt(
+                                      req.dueTime
+                                    )}`;
+                                  })()})`
                                 : ""}
                               {req.reason ? ` · Reason: "${req.reason}"` : ""}
                             </p>
@@ -2897,7 +2938,7 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                 <img
                                   src={getEquipmentPhotoUrl(item)}
                                   alt={item.name}
-                                  className="h-12 w-12 shrink-0 rounded-xl border border-slate-200 bg-slate-100 object-cover"
+                                  className="h-12 w-14 shrink-0 rounded-xl border border-slate-200 bg-slate-50 p-1 object-contain"
                                 />
                                 <div className="min-w-0">
                                   <p className="font-semibold text-slate-900">
@@ -4291,17 +4332,47 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                       Schedule &amp; Purpose
                     </p>
                     <p className="text-slate-700">
-                      <span className="font-semibold">Start Date:</span>{" "}
+                      <span className="font-semibold">
+                        {selectedRequest.type === "Request" ||
+                        selectedRequest.category === "Campus Facilities"
+                          ? "Start Date & Time:"
+                          : selectedRequest.type === "Reserve"
+                          ? "Pickup Date & Time:"
+                          : "Borrow Date & Time:"}
+                      </span>{" "}
                       {selectedRequest.startDate}
                       {selectedRequest.pickupTime
-                        ? ` at ${selectedRequest.pickupTime}`
+                        ? ` at ${(() => {
+                            const m = selectedRequest.pickupTime
+                              .trim()
+                              .match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+                            if (!m) return selectedRequest.pickupTime;
+                            const h24 = Number(m[1]);
+                            return `${h24 % 12 || 12}:${m[2]} ${
+                              h24 >= 12 ? "PM" : "AM"
+                            }`;
+                          })()}`
                         : ""}
                     </p>
                     <p className="text-slate-700">
-                      <span className="font-semibold">Due Date:</span>{" "}
+                      <span className="font-semibold">
+                        {selectedRequest.type === "Request" ||
+                        selectedRequest.category === "Campus Facilities"
+                          ? "End Date & Time:"
+                          : "Return / Due Date & Time:"}
+                      </span>{" "}
                       {selectedRequest.dueDate}
                       {selectedRequest.dueTime
-                        ? ` at ${selectedRequest.dueTime}`
+                        ? ` at ${(() => {
+                            const m = selectedRequest.dueTime
+                              .trim()
+                              .match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+                            if (!m) return selectedRequest.dueTime;
+                            const h24 = Number(m[1]);
+                            return `${h24 % 12 || 12}:${m[2]} ${
+                              h24 >= 12 ? "PM" : "AM"
+                            }`;
+                          })()}`
                         : ""}
                     </p>
                     <p className="text-slate-700">
@@ -4792,11 +4863,11 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
             </div>
 
             <div className="mt-4 space-y-4 text-xs">
-              <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+              <div className="flex h-60 w-full items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <img
                   src={getEquipmentPhotoUrl(selectedEquipment)}
                   alt={selectedEquipment.name}
-                  className="h-48 w-full object-cover"
+                  className="max-h-full max-w-full rounded-lg object-contain"
                 />
               </div>
 

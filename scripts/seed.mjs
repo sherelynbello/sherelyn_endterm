@@ -169,7 +169,7 @@ async function seedMember() {
       sex: "Male",
       contact_number: "+639171234567",
       member_role: "Student",
-      member_id: "2026-1234",
+      member_id: "20260001",
       course: "BS Information Systems",
       profile_completed: true,
       deactivated: false,

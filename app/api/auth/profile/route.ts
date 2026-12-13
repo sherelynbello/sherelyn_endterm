@@ -171,18 +171,18 @@ export async function POST(request: Request) {
         : memberRole === "Faculty"
         ? "Faculty ID"
         : "Staff ID";
+    const normalizedMemberId = memberId.replace(/\D/g, "");
     const allMembers = await listMembers();
-    const duplicateIdOwner = allMembers.find(
-      (m) =>
-        m.email !== currentEmail &&
-        !m.deactivated &&
-        (m.memberId ?? "").trim() === memberId
-    );
+    const duplicateIdOwner = allMembers.find((m) => {
+      if (m.email === currentEmail) return false;
+      const otherDigits = (m.memberId ?? "").replace(/\D/g, "");
+      return otherDigits.length > 0 && otherDigits === normalizedMemberId;
+    });
     if (duplicateIdOwner) {
       return {
         status: 409,
         body: {
-          error: `This ${idLabel} (${memberId}) is already registered to another account.`,
+          error: `This ${idLabel} (${normalizedMemberId}) is already registered to another account.`,
         },
       };
     }

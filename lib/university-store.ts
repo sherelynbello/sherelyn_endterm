@@ -1140,17 +1140,75 @@ async function nextRequestCode(): Promise<string> {
   return `REQ-${String(data).padStart(4, "0")}`;
 }
 
+const LIGHTWEIGHT_REQUEST_COLS =
+  "id,request_code,borrower_name,email,equipment_id,equipment_name,category,storage_location,request_type,status,reason,letter_file_name,signed_letter_file_name,approved_by,approved_by_name,approved_at,decline_reason,start_date,due_date,pickup_time,due_time,created_at";
+
+const requestAttachmentCache = new Map<
+  string,
+  {
+    letterFileUrl?: string;
+    signedLetterFileUrl?: string;
+    adminSignatureUrl?: string;
+  }
+>();
+
 export async function listRequests(email?: string): Promise<EquipmentRequestItem[]> {
   const supabase = getSupabaseAdmin();
   if (!supabase) throw dbError("Supabase is not configured", null);
   const query = supabase
     .from("equipment_requests")
-    .select("*")
+    .select(LIGHTWEIGHT_REQUEST_COLS)
     .order("created_at", { ascending: false });
   if (email !== undefined) query.eq("email", normalizeEmail(email));
   const { data, error } = await query;
   if (error) throw dbError("Failed to list equipment requests", error);
-  return (data as RequestRow[]).map(requestRowToItem);
+
+  const items = (data as unknown as RequestRow[]).map(requestRowToItem);
+  const missingIds = items
+    .filter((item) => !requestAttachmentCache.has(item.id))
+    .map((item) => item.id);
+
+  if (missingIds.length > 0) {
+    const chunks: string[][] = [];
+    for (let i = 0; i < missingIds.length; i += 4) {
+      chunks.push(missingIds.slice(i, i + 4));
+    }
+    await Promise.all(
+      chunks.map(async (chunk) => {
+        const { data: attRows, error: attError } = await supabase
+          .from("equipment_requests")
+          .select("id,letter_file_url,signed_letter_file_url,admin_signature_url")
+          .in("id", chunk);
+        if (!attError && attRows) {
+          for (const row of attRows as Array<{
+            id: string;
+            letter_file_url: string | null;
+            signed_letter_file_url: string | null;
+            admin_signature_url: string | null;
+          }>) {
+            requestAttachmentCache.set(row.id, {
+              letterFileUrl: row.letter_file_url ?? undefined,
+              signedLetterFileUrl: row.signed_letter_file_url ?? undefined,
+              adminSignatureUrl: row.admin_signature_url ?? undefined,
+            });
+          }
+        }
+      })
+    );
+  }
+
+  return items.map((item) => {
+    const cached = requestAttachmentCache.get(item.id);
+    return cached
+      ? {
+          ...item,
+          letterFileUrl: cached.letterFileUrl ?? item.letterFileUrl,
+          signedLetterFileUrl:
+            cached.signedLetterFileUrl ?? item.signedLetterFileUrl,
+          adminSignatureUrl: cached.adminSignatureUrl ?? item.adminSignatureUrl,
+        }
+      : item;
+  });
 }
 
 export async function listFacilityBookings() {
@@ -1262,6 +1320,7 @@ export async function updateRequest(
     .select("*")
     .maybeSingle();
   if (error) throw dbError("Failed to update request", error);
+  requestAttachmentCache.delete(id);
   return data ? requestRowToItem(data as RequestRow) : null;
 }
 
@@ -1271,6 +1330,7 @@ export async function deleteRequest(id: string): Promise<void> {
   if (!supabase) throw dbError("Supabase is not configured", null);
   const { error } = await supabase.from("equipment_requests").delete().eq("id", id);
   if (error) throw dbError("Failed to delete request", error);
+  requestAttachmentCache.delete(id);
 }
 
 export async function reassignRequestsEmail(

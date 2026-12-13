@@ -44,6 +44,9 @@ create table if not exists public.members (
 
 create index if not exists idx_members_email on public.members (email);
 create index if not exists idx_members_member_id on public.members (member_id);
+create unique index if not exists idx_members_member_id_digits_unique
+  on public.members ((regexp_replace(member_id, '\D', '', 'g')))
+  where member_id is not null and regexp_replace(member_id, '\D', '', 'g') <> '';
 
 drop trigger if exists trg_members_updated_at on public.members;
 create trigger trg_members_updated_at

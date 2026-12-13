@@ -143,6 +143,113 @@ function getTodayIso(): string {
   )}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
+function getCurrentTimeHm(): string {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, "0")}:${String(
+    now.getMinutes()
+  ).padStart(2, "0")}`;
+}
+
+function parseHmToMinutes(hm?: string): number | null {
+  if (!hm) return null;
+  const m = hm.trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function minutesToHm(totalMins: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.floor(totalMins)));
+  const hh = Math.floor(clamped / 60);
+  const mm = clamped % 60;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+function addDaysToIso(isoDate: string, days: number): string {
+  const parts = isoDate.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return isoDate;
+  const d = new Date(parts[0], parts[1] - 1, parts[2] + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
+    2,
+    "0"
+  )}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function getDefaultScheduleForDate(chosenDate: string): {
+  startDate: string;
+  dueDate: string;
+  pickupTime: string;
+  dueTime: string;
+} {
+  const todayIso = getTodayIsoLocal();
+  const safeStart = chosenDate && chosenDate >= todayIso ? chosenDate : todayIso;
+  if (safeStart > todayIso) {
+    return {
+      startDate: safeStart,
+      dueDate: safeStart,
+      pickupTime: "09:00",
+      dueTime: "10:00",
+    };
+  }
+  const now = new Date();
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const roundedStart = Math.max(8 * 60, Math.ceil((nowMins + 1) / 5) * 5);
+  if (roundedStart >= 23 * 60 + 30) {
+    const startClamped = Math.min(nowMins + 1, 23 * 60 + 55);
+    return {
+      startDate: todayIso,
+      dueDate: addDaysToIso(todayIso, 1),
+      pickupTime: minutesToHm(startClamped),
+      dueTime: "09:00",
+    };
+  }
+  return {
+    startDate: todayIso,
+    dueDate: todayIso,
+    pickupTime: minutesToHm(roundedStart),
+    dueTime: minutesToHm(Math.min(roundedStart + 60, 23 * 60 + 59)),
+  };
+}
+
+function formatTime12h(hm?: string): string {
+  if (!hm) return "";
+  const mins = parseHmToMinutes(hm);
+  if (mins === null) return hm;
+  const hours24 = Math.floor(mins / 60);
+  const minutes = mins % 60;
+  const period = hours24 >= 12 ? "PM" : "AM";
+  const hours12 = hours24 % 12 || 12;
+  return `${hours12}:${String(minutes).padStart(2, "0")} ${period}`;
+}
+
+function getRequestScheduleLabels(
+  type?: string,
+  category?: string
+): {
+  startLabel: string;
+  endLabel: string;
+  reasonLabel: string;
+} {
+  if (type === "Request" || category === "Campus Facilities") {
+    return {
+      startLabel: "Start Date & Time",
+      endLabel: "End Date & Time",
+      reasonLabel: "Purpose / Event Reason",
+    };
+  }
+  if (type === "Reserve") {
+    return {
+      startLabel: "Pickup Date & Time",
+      endLabel: "Return / Due Date & Time",
+      reasonLabel: "Purpose / Reason",
+    };
+  }
+  return {
+    startLabel: "Borrow Date & Time",
+    endLabel: "Return / Due Date & Time",
+    reasonLabel: "Purpose / Reason",
+  };
+}
+
 export default function UniversityPortal({
   student,
   onSignOut,
@@ -876,8 +983,10 @@ export default function UniversityPortal({
               req.reason ? ` — "${req.reason}"` : ""
             }`,
       meta: `${req.requestCode} · ${req.startDate}${
-        req.pickupTime ? ` at ${req.pickupTime}` : ""
-      } → ${req.dueDate}${req.dueTime ? ` at ${req.dueTime}` : ""}`,
+        req.pickupTime ? ` at ${formatTime12h(req.pickupTime)}` : ""
+      } → ${req.dueDate}${
+        req.dueTime ? ` at ${formatTime12h(req.dueTime)}` : ""
+      }`,
       status: req.status,
       targetView: "requests" as PortalView,
     }));
@@ -995,14 +1104,16 @@ export default function UniversityPortal({
       setFormCategory(item.category);
       setFormEquipmentId(item.id);
     }
-    const chosenDate = preselectedDate || getTodayIso();
+    const schedule = getDefaultScheduleForDate(
+      preselectedDate || getTodayIso()
+    );
     setFormReason("");
     setLetterFileName("");
     setLetterFileUrl("");
-    setBorrowDate(chosenDate);
-    setDueDate(chosenDate);
-    setPickupTime("09:00");
-    setDueTime("10:00");
+    setBorrowDate(schedule.startDate);
+    setDueDate(schedule.dueDate);
+    setPickupTime(schedule.pickupTime);
+    setDueTime(schedule.dueTime);
     setRequestErrors({});
     requestKeyRef.current = null;
     setToast(null);
@@ -1017,10 +1128,15 @@ export default function UniversityPortal({
     if (isSubmittingRequest || !selectedFormItem) return;
     if (!checkActionRateLimit()) return;
 
+    const isFacilityReq =
+      view === "facility-form" ||
+      selectedFormItem.category === "Campus Facilities";
     const todayIso = getTodayIsoLocal();
     if (!borrowDate || borrowDate < todayIso) {
       setRequestErrors({
-        startDate: "Request date cannot be in the past.",
+        startDate: isFacilityReq
+          ? "Start date cannot be in the past."
+          : "Request date cannot be in the past.",
       });
       scrollToFieldById("start-date");
       return;
@@ -1028,9 +1144,66 @@ export default function UniversityPortal({
 
     if (!dueDate || dueDate < borrowDate) {
       setRequestErrors({
-        dueDate: "Due date cannot be earlier than the borrow/pickup date.",
+        dueDate: isFacilityReq
+          ? "End date cannot be earlier than the start date."
+          : "Return / due date cannot be earlier than the borrow / pickup date.",
       });
       scrollToFieldById("due-date");
+      return;
+    }
+
+    const nowHm = getCurrentTimeHm();
+    const nowMins = parseHmToMinutes(nowHm) ?? 0;
+    const pickupMins = parseHmToMinutes(pickupTime);
+    const dueMins = parseHmToMinutes(dueTime);
+
+    if (!pickupTime || pickupMins === null) {
+      setRequestErrors({
+        pickupTime: isFacilityReq
+          ? "Please select a valid start time."
+          : "Please select a valid borrow / pickup time.",
+      });
+      scrollToFieldById("pickup-time");
+      return;
+    }
+
+    if (borrowDate === todayIso && pickupMins < nowMins) {
+      setRequestErrors({
+        pickupTime: isFacilityReq
+          ? "Start time cannot be in the past. Please choose a present or upcoming time."
+          : "Borrow / pickup time cannot be in the past. Please choose a present or upcoming time.",
+      });
+      scrollToFieldById("pickup-time");
+      return;
+    }
+
+    if (!dueTime || dueMins === null) {
+      setRequestErrors({
+        dueTime: isFacilityReq
+          ? "Please select a valid end time."
+          : "Please select a valid return / due time.",
+      });
+      scrollToFieldById("due-time");
+      return;
+    }
+
+    if (dueDate === todayIso && dueMins <= nowMins) {
+      setRequestErrors({
+        dueTime: isFacilityReq
+          ? "End time must be a present or future time, not in the past."
+          : "Return / due time must be a present or future time, not in the past.",
+      });
+      scrollToFieldById("due-time");
+      return;
+    }
+
+    if (dueDate === borrowDate && dueMins <= pickupMins) {
+      setRequestErrors({
+        dueTime: isFacilityReq
+          ? "End time must be later than the start time."
+          : "Return / due time must be later than the borrow / pickup time.",
+      });
+      scrollToFieldById("due-time");
       return;
     }
 
@@ -2445,7 +2618,7 @@ export default function UniversityPortal({
                                     <img
                                       src={getEquipmentPhotoUrl(item)}
                                       alt={item.name}
-                                      className="h-9 w-14 shrink-0 rounded-lg object-cover ring-1 ring-slate-200 transition duration-200 group-hover:scale-110"
+                                      className="h-11 w-14 shrink-0 rounded-lg bg-slate-50 p-0.5 object-contain ring-1 ring-slate-200 transition duration-200 group-hover:scale-110"
                                     />
                                     <span className="transition group-hover:text-[#b57917]">
                                       {item.name}
@@ -2555,7 +2728,7 @@ export default function UniversityPortal({
                                           imageUrl: matched?.imageUrl,
                                         })}
                                         alt={req.equipmentName}
-                                        className="h-9 w-14 shrink-0 rounded-lg object-cover ring-1 ring-slate-200"
+                                        className="h-11 w-14 shrink-0 rounded-lg bg-slate-50 p-0.5 object-contain ring-1 ring-slate-200"
                                       />
                                       <span>{req.equipmentName}</span>
                                     </div>
@@ -2700,11 +2873,11 @@ export default function UniversityPortal({
                             }`}
                           >
                             <div>
-                              <div className="relative h-36 w-full overflow-hidden bg-slate-900">
+                              <div className="relative flex h-56 w-full items-center justify-center overflow-hidden border-b border-slate-100 bg-slate-50/90 p-3">
                                 <img
                                   src={getEquipmentPhotoUrl(item)}
                                   alt={item.name}
-                                  className="h-full w-full object-cover"
+                                  className="max-h-full max-w-full rounded-lg object-contain transition duration-200 hover:scale-[1.03]"
                                 />
                                 <span
                                   className={`absolute top-3 right-3 rounded-full px-2.5 py-0.5 text-[11px] font-semibold shadow-xs ${
@@ -2842,11 +3015,11 @@ export default function UniversityPortal({
                           }`}
                         >
                           <div>
-                            <div className="relative h-44 w-full overflow-hidden bg-slate-900">
+                            <div className="relative flex h-52 w-full items-center justify-center overflow-hidden border-b border-slate-100 bg-slate-50/90 p-2.5">
                               <img
                                 src={getEquipmentPhotoUrl(facility)}
                                 alt={facility.name}
-                                className="h-full w-full object-cover"
+                                className="max-h-full max-w-full rounded-xl object-contain transition duration-200 hover:scale-[1.02]"
                               />
                               <span
                                 className={`absolute top-3 right-3 rounded-full px-2.5 py-0.5 text-[11px] font-semibold shadow-xs ${
@@ -2905,7 +3078,7 @@ export default function UniversityPortal({
                                     {activeRes.dueDate}
                                   </span>
                                   {activeRes.dueTime
-                                    ? ` (${activeRes.dueTime})`
+                                    ? ` (${formatTime12h(activeRes.dueTime)})`
                                     : ""}
                                   .
                                 </div>
@@ -3080,7 +3253,7 @@ export default function UniversityPortal({
                               <img
                                 src={getEquipmentPhotoUrl(selectedFormItem)}
                                 alt={selectedFormItem.name}
-                                className="h-12 w-18 shrink-0 rounded-lg object-cover ring-1 ring-slate-200"
+                                className="h-14 w-18 shrink-0 rounded-lg bg-white p-1 object-contain ring-1 ring-slate-200"
                               />
                               <div>
                                 <p className="text-sm font-bold text-slate-900">
@@ -3146,7 +3319,9 @@ export default function UniversityPortal({
                             htmlFor="start-date"
                             className="mb-1.5 block text-xs font-semibold text-slate-700"
                           >
-                            {view === "borrow-form"
+                            {view === "facility-form"
+                              ? "Start Date *"
+                              : view === "borrow-form"
                               ? "Borrow Date *"
                               : "Pickup Date *"}
                           </label>
@@ -3160,7 +3335,13 @@ export default function UniversityPortal({
                               const nextStart = e.target.value;
                               const today = getTodayIsoLocal();
                               if (nextStart && nextStart < today) {
-                                setBorrowDate(today);
+                                const fallback = getDefaultScheduleForDate(today);
+                                setBorrowDate(fallback.startDate);
+                                setPickupTime(fallback.pickupTime);
+                                if (!dueDate || dueDate <= today) {
+                                  setDueDate(fallback.dueDate);
+                                  setDueTime(fallback.dueTime);
+                                }
                                 setRequestErrors((prev) => ({
                                   ...prev,
                                   startDate: "Past dates cannot be selected.",
@@ -3168,13 +3349,32 @@ export default function UniversityPortal({
                                 return;
                               }
                               setBorrowDate(nextStart);
+                              let effectiveDueDate = dueDate;
                               if (dueDate && nextStart && dueDate < nextStart) {
+                                effectiveDueDate = nextStart;
                                 setDueDate(nextStart);
+                              }
+                              if (nextStart === today) {
+                                const nowMins =
+                                  parseHmToMinutes(getCurrentTimeHm()) ?? 0;
+                                const curPickupMins =
+                                  parseHmToMinutes(pickupTime) ?? 0;
+                                if (curPickupMins < nowMins) {
+                                  const refreshed =
+                                    getDefaultScheduleForDate(today);
+                                  setPickupTime(refreshed.pickupTime);
+                                  if (effectiveDueDate === today) {
+                                    setDueDate(refreshed.dueDate);
+                                    setDueTime(refreshed.dueTime);
+                                  }
+                                }
                               }
                               setRequestErrors((prev) => ({
                                 ...prev,
                                 startDate: "",
                                 dueDate: "",
+                                pickupTime: "",
+                                dueTime: "",
                               }));
                               requestKeyRef.current = null;
                             }}
@@ -3207,13 +3407,75 @@ export default function UniversityPortal({
                             id="pickup-time"
                             type="time"
                             required
+                            min={
+                              borrowDate === getTodayIsoLocal()
+                                ? getCurrentTimeHm()
+                                : undefined
+                            }
                             value={pickupTime}
                             onChange={(e) => {
-                              setPickupTime(e.target.value);
+                              const nextPickup = e.target.value;
+                              setPickupTime(nextPickup);
                               requestKeyRef.current = null;
+
+                              const today = getTodayIsoLocal();
+                              const nowMins =
+                                parseHmToMinutes(getCurrentTimeHm()) ?? 0;
+                              const nextStartMins =
+                                parseHmToMinutes(nextPickup);
+                              const curDueMins = parseHmToMinutes(dueTime);
+
+                              let startErr = "";
+                              if (
+                                borrowDate === today &&
+                                nextStartMins !== null &&
+                                nextStartMins < nowMins
+                              ) {
+                                startErr =
+                                  view === "facility-form"
+                                    ? "Start time cannot be in the past."
+                                    : "Borrow / pickup time cannot be in the past.";
+                              }
+
+                              if (
+                                dueDate === borrowDate &&
+                                nextStartMins !== null &&
+                                (curDueMins === null ||
+                                  curDueMins <= nextStartMins)
+                              ) {
+                                if (nextStartMins >= 23 * 60 + 59) {
+                                  setDueDate(addDaysToIso(borrowDate, 1));
+                                  setDueTime("09:00");
+                                } else {
+                                  setDueTime(
+                                    minutesToHm(
+                                      Math.min(
+                                        nextStartMins + 60,
+                                        23 * 60 + 59
+                                      )
+                                    )
+                                  );
+                                }
+                              }
+
+                              setRequestErrors((prev) => ({
+                                ...prev,
+                                pickupTime: startErr,
+                                dueTime: "",
+                              }));
                             }}
-                            className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-800 focus:border-[#dca03a] focus:outline-none"
+                            aria-invalid={Boolean(requestErrors.pickupTime)}
+                            className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
+                              requestErrors.pickupTime
+                                ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
+                                : "border-slate-200 focus:border-[#dca03a]"
+                            }`}
                           />
+                          {requestErrors.pickupTime && (
+                            <p className="mt-1 text-xs font-medium text-rose-600">
+                              {requestErrors.pickupTime}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -3223,7 +3485,9 @@ export default function UniversityPortal({
                             htmlFor="due-date"
                             className="mb-1.5 block text-xs font-semibold text-slate-700"
                           >
-                            Return / Due Date *
+                            {view === "facility-form"
+                              ? "End Date *"
+                              : "Return / Due Date *"}
                           </label>
                           <input
                             id="due-date"
@@ -3232,10 +3496,42 @@ export default function UniversityPortal({
                             min={borrowDate || getTodayIsoLocal()}
                             value={dueDate}
                             onChange={(e) => {
-                              setDueDate(e.target.value);
+                              const nextDueDate = e.target.value;
+                              const minDate = borrowDate || getTodayIsoLocal();
+                              if (nextDueDate && nextDueDate < minDate) {
+                                setDueDate(minDate);
+                                setRequestErrors((prev) => ({
+                                  ...prev,
+                                  dueDate:
+                                    view === "facility-form"
+                                      ? "End date cannot be earlier than the start date."
+                                      : "Return / due date cannot be earlier than the borrow / pickup date.",
+                                }));
+                                return;
+                              }
+                              setDueDate(nextDueDate);
+                              const startMins = parseHmToMinutes(pickupTime);
+                              const endMins = parseHmToMinutes(dueTime);
+                              if (
+                                nextDueDate === borrowDate &&
+                                startMins !== null &&
+                                (endMins === null || endMins <= startMins)
+                              ) {
+                                if (startMins >= 23 * 60 + 59) {
+                                  setDueDate(addDaysToIso(borrowDate, 1));
+                                  setDueTime("09:00");
+                                } else {
+                                  setDueTime(
+                                    minutesToHm(
+                                      Math.min(startMins + 60, 23 * 60 + 59)
+                                    )
+                                  );
+                                }
+                              }
                               setRequestErrors((prev) => ({
                                 ...prev,
                                 dueDate: "",
+                                dueTime: "",
                               }));
                               requestKeyRef.current = null;
                             }}
@@ -3266,13 +3562,76 @@ export default function UniversityPortal({
                             id="due-time"
                             type="time"
                             required
+                            min={
+                              dueDate === borrowDate &&
+                              parseHmToMinutes(pickupTime) !== null
+                                ? minutesToHm(
+                                    Math.min(
+                                      (parseHmToMinutes(pickupTime) ?? 0) + 1,
+                                      23 * 60 + 59
+                                    )
+                                  )
+                                : dueDate === getTodayIsoLocal()
+                                ? minutesToHm(
+                                    Math.min(
+                                      (parseHmToMinutes(getCurrentTimeHm()) ??
+                                        0) + 1,
+                                      23 * 60 + 59
+                                    )
+                                  )
+                                : undefined
+                            }
                             value={dueTime}
                             onChange={(e) => {
-                              setDueTime(e.target.value);
+                              const nextDueTime = e.target.value;
+                              setDueTime(nextDueTime);
                               requestKeyRef.current = null;
+
+                              const today = getTodayIsoLocal();
+                              const nowMins =
+                                parseHmToMinutes(getCurrentTimeHm()) ?? 0;
+                              const startMins = parseHmToMinutes(pickupTime);
+                              const endMins = parseHmToMinutes(nextDueTime);
+
+                              let endErr = "";
+                              if (
+                                dueDate === today &&
+                                endMins !== null &&
+                                endMins <= nowMins
+                              ) {
+                                endErr =
+                                  view === "facility-form"
+                                    ? "End time must be a present or future time, not in the past."
+                                    : "Return / due time must be a present or future time, not in the past.";
+                              } else if (
+                                dueDate === borrowDate &&
+                                startMins !== null &&
+                                endMins !== null &&
+                                endMins <= startMins
+                              ) {
+                                endErr =
+                                  view === "facility-form"
+                                    ? "End time must be later than the start time."
+                                    : "Return / due time must be later than the borrow / pickup time.";
+                              }
+
+                              setRequestErrors((prev) => ({
+                                ...prev,
+                                dueTime: endErr,
+                              }));
                             }}
-                            className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-slate-800 focus:border-[#dca03a] focus:outline-none"
+                            aria-invalid={Boolean(requestErrors.dueTime)}
+                            className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
+                              requestErrors.dueTime
+                                ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
+                                : "border-slate-200 focus:border-[#dca03a]"
+                            }`}
                           />
+                          {requestErrors.dueTime && (
+                            <p className="mt-1 text-xs font-medium text-rose-600">
+                              {requestErrors.dueTime}
+                            </p>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -3425,10 +3784,10 @@ export default function UniversityPortal({
                       Request Tracker
                     </p>
                     <h2 className="text-2xl font-bold text-slate-900">
-                      My Borrow
+                      My Requests
                     </h2>
                     <p className="mt-1 text-sm text-slate-500">
-                      Track pending, declined, and currently borrowed equipment
+                      Track pending, declined, and currently active equipment
                       and facility requests in one place.
                     </p>
                   </div>
@@ -3486,7 +3845,7 @@ export default function UniversityPortal({
                                   imageUrl: matchedItem?.imageUrl,
                                 })}
                                 alt={req.equipmentName}
-                                className="h-14 w-20 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
+                                className="h-16 w-20 shrink-0 rounded-xl bg-slate-50 p-1 object-contain ring-1 ring-slate-200"
                               />
                               <div>
                                 <h4 className="text-base font-bold text-slate-900">
@@ -3504,51 +3863,63 @@ export default function UniversityPortal({
                             </span>
                           </div>
 
-                          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                            <div className="rounded-xl bg-slate-50 px-4 py-3">
-                              <p className="text-xs text-slate-400">
-                                {req.type === "Reserve"
-                                  ? "Pickup date"
-                                  : "Borrow date"}
-                              </p>
-                              <p className="mt-0.5 text-sm font-bold text-slate-800">
-                                {req.startDate}
-                                {req.pickupTime ? ` at ${req.pickupTime}` : ""}
-                              </p>
-                            </div>
-                            <div className="rounded-xl bg-slate-50 px-4 py-3">
-                              <p className="text-xs text-slate-400">
-                                Due date
-                              </p>
-                              <p className="mt-0.5 text-sm font-bold text-slate-800">
-                                {req.dueDate}
-                                {req.dueTime ? ` at ${req.dueTime}` : ""}
-                              </p>
-                            </div>
-                          </div>
+                          {(() => {
+                            const scheduleLabels = getRequestScheduleLabels(
+                              req.type,
+                              req.category
+                            );
+                            return (
+                              <>
+                                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                  <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                    <p className="text-xs text-slate-400">
+                                      {scheduleLabels.startLabel}
+                                    </p>
+                                    <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                      {req.startDate}
+                                      {req.pickupTime
+                                        ? ` at ${formatTime12h(req.pickupTime)}`
+                                        : ""}
+                                    </p>
+                                  </div>
+                                  <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                    <p className="text-xs text-slate-400">
+                                      {scheduleLabels.endLabel}
+                                    </p>
+                                    <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                      {req.dueDate}
+                                      {req.dueTime
+                                        ? ` at ${formatTime12h(req.dueTime)}`
+                                        : ""}
+                                    </p>
+                                  </div>
+                                </div>
 
-                          {req.status === "Declined" && (
-                            <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50/80 px-4 py-3">
-                              <p className="text-xs font-semibold text-rose-700">
-                                Reason for Decline
-                              </p>
-                              <p className="mt-0.5 text-sm font-medium text-rose-900">
-                                {req.declineReason ||
-                                  "No reason was provided by the administrator."}
-                              </p>
-                            </div>
-                          )}
+                                {req.status === "Declined" && (
+                                  <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50/80 px-4 py-3">
+                                    <p className="text-xs font-semibold text-rose-700">
+                                      Reason for Decline
+                                    </p>
+                                    <p className="mt-0.5 text-sm font-medium text-rose-900">
+                                      {req.declineReason ||
+                                        "No reason was provided by the administrator."}
+                                    </p>
+                                  </div>
+                                )}
 
-                          {req.reason && (
-                            <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
-                              <p className="text-xs text-slate-400">
-                                Reason for borrowing
-                              </p>
-                              <p className="mt-0.5 text-sm font-medium text-slate-700">
-                                {req.reason}
-                              </p>
-                            </div>
-                          )}
+                                {req.reason && (
+                                  <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
+                                    <p className="text-xs text-slate-400">
+                                      {scheduleLabels.reasonLabel}
+                                    </p>
+                                    <p className="mt-0.5 text-sm font-medium text-slate-700">
+                                      {req.reason}
+                                    </p>
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
 
                           {req.letterFileName && (
                             <div className="mt-3 flex items-center justify-between gap-3 rounded-xl bg-[#fef7e6]/60 px-4 py-2.5">
@@ -3737,10 +4108,11 @@ export default function UniversityPortal({
                       },
                       {
                         key: "borrowed",
-                        title: "Currently Borrowed",
+                        title: "Currently Borrowed / Booked",
                         items: borrowedRequests,
                         countClass: "text-emerald-600",
-                        emptyText: "No currently borrowed equipment.",
+                        emptyText:
+                          "No currently borrowed equipment or booked facilities.",
                       },
                     ];
 
@@ -3824,7 +4196,7 @@ export default function UniversityPortal({
                                       imageUrl: matchedItem?.imageUrl,
                                     })}
                                     alt={req.equipmentName}
-                                    className="h-14 w-20 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
+                                    className="h-16 w-20 shrink-0 rounded-xl bg-slate-50 p-1 object-contain ring-1 ring-slate-200"
                                   />
                                   <div>
                                     <h4 className="text-base font-bold text-slate-900">
@@ -3840,41 +4212,55 @@ export default function UniversityPortal({
                                 </span>
                               </div>
 
-                              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                <div className="rounded-xl bg-slate-50 px-4 py-3">
-                                  <p className="text-xs text-slate-400">
-                                    {req.type === "Reserve"
-                                      ? "Pickup date"
-                                      : "Borrow date"}
-                                  </p>
-                                  <p className="mt-0.5 text-sm font-bold text-slate-800">
-                                    {req.startDate}
-                                    {req.pickupTime
-                                      ? ` at ${req.pickupTime}`
-                                      : ""}
-                                  </p>
-                                </div>
-                                <div className="rounded-xl bg-slate-50 px-4 py-3">
-                                  <p className="text-xs text-slate-400">
-                                    Due date
-                                  </p>
-                                  <p className="mt-0.5 text-sm font-bold text-slate-800">
-                                    {req.dueDate}
-                                    {req.dueTime ? ` at ${req.dueTime}` : ""}
-                                  </p>
-                                </div>
-                              </div>
+                              {(() => {
+                                const scheduleLabels = getRequestScheduleLabels(
+                                  req.type,
+                                  req.category
+                                );
+                                return (
+                                  <>
+                                    <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                      <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                        <p className="text-xs text-slate-400">
+                                          {scheduleLabels.startLabel}
+                                        </p>
+                                        <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                          {req.startDate}
+                                          {req.pickupTime
+                                            ? ` at ${formatTime12h(
+                                                req.pickupTime
+                                              )}`
+                                            : ""}
+                                        </p>
+                                      </div>
+                                      <div className="rounded-xl bg-slate-50 px-4 py-3">
+                                        <p className="text-xs text-slate-400">
+                                          {scheduleLabels.endLabel}
+                                        </p>
+                                        <p className="mt-0.5 text-sm font-bold text-slate-800">
+                                          {req.dueDate}
+                                          {req.dueTime
+                                            ? ` at ${formatTime12h(
+                                                req.dueTime
+                                              )}`
+                                            : ""}
+                                        </p>
+                                      </div>
+                                    </div>
 
-                              {req.reason && (
-                                <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
-                                  <p className="text-xs text-slate-400">
-                                    Reason for borrowing
-                                  </p>
-                                  <p className="mt-0.5 text-sm font-medium text-slate-700">
-                                    {req.reason}
-                                  </p>
-                                </div>
-                              )}
+                                    {req.reason && (
+                                      <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3">
+                                        <p className="text-xs text-slate-400">
+                                          {scheduleLabels.reasonLabel}
+                                        </p>
+                                        <p className="mt-0.5 text-sm font-medium text-slate-700">
+                                          {req.reason}
+                                        </p>
+                                      </div>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </div>
                           );
                         })}
@@ -4491,10 +4877,20 @@ export default function UniversityPortal({
                           value={memberRole}
                           hasError={Boolean(profileErrors.memberRole)}
                           onChange={(val) => {
-                            setMemberRole(val as MemberRole);
+                            const nextRole = val as MemberRole;
+                            if (
+                              (nextRole === "Staff" || nextRole === "Faculty") &&
+                              memberRole === "Student" &&
+                              catalogCourses.some((c) => c.name === course)
+                            ) {
+                              setCourse("");
+                            }
+                            setCustomCourseMode(false);
+                            setMemberRole(nextRole);
                             setProfileErrors((prev) => ({
                               ...prev,
                               memberRole: "",
+                              course: "",
                             }));
                             profileKeyRef.current = null;
                           }}
@@ -4561,22 +4957,33 @@ export default function UniversityPortal({
                           )}
                         </div>
 
-                        {memberRole === "Staff" ? (
+                        {memberRole !== "Student" ? (
                           <div>
                             <label
                               htmlFor="member-course"
                               className="mb-1.5 block text-xs font-semibold text-slate-700"
                             >
-                              Office / Department *
+                              {memberRole === "Staff"
+                                ? "Office / Department *"
+                                : memberRole === "Faculty"
+                                ? "Faculty Department / College *"
+                                : "Course / Department * (Select Member Type first)"}
                             </label>
                             <input
                               id="member-course"
                               type="text"
                               required
-                              placeholder="e.g. Equipment Control Office"
+                              disabled={!memberRole}
+                              placeholder={
+                                memberRole === "Staff"
+                                  ? "Type your office or department (e.g. Equipment Control Office)"
+                                  : memberRole === "Faculty"
+                                  ? "Type your department or college (e.g. College of Computing & Engineering)"
+                                  : "Select Member Type above first"
+                              }
                               value={course}
                               onChange={(e) => {
-                                setCourse(e.target.value.replace(/\d/g, ""));
+                                setCourse(e.target.value);
                                 setProfileErrors((prev) => ({
                                   ...prev,
                                   course: "",
@@ -4584,7 +4991,7 @@ export default function UniversityPortal({
                                 profileKeyRef.current = null;
                               }}
                               aria-invalid={Boolean(profileErrors.course)}
-                              className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
+                              className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 ${
                                 profileErrors.course
                                   ? "border-rose-500 ring-2 ring-rose-500/25 focus:border-rose-500"
                                   : "border-slate-200 focus:border-[#dca03a]"
@@ -4602,16 +5009,8 @@ export default function UniversityPortal({
                               <>
                                 <CustomDropdown
                                   id="member-course"
-                                  label={
-                                    memberRole === "Faculty"
-                                      ? "Faculty Department / College *"
-                                      : "Course / Program *"
-                                  }
-                                  placeholder={
-                                    memberRole === "Faculty"
-                                      ? "Choose Faculty Department / Program"
-                                      : "Choose Course / Program"
-                                  }
+                                  label="Course / Program *"
+                                  placeholder="Choose Course / Program"
                                   value={
                                     customCourseMode ||
                                     (course.trim() !== "" &&
@@ -4663,11 +5062,7 @@ export default function UniversityPortal({
                                   <input
                                     type="text"
                                     required
-                                    placeholder={
-                                      memberRole === "Faculty"
-                                        ? "Enter your Faculty Department / Program"
-                                        : "Enter your Course / Program"
-                                    }
+                                    placeholder="Enter your Course / Program"
                                     value={course}
                                     onChange={(e) => {
                                       setCourse(
