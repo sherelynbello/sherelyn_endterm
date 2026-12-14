@@ -780,9 +780,48 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
         return false;
       }
       applyOverviewData(res.data);
-      if (selectedRequest && selectedRequest.id === requestId) {
-        const updated = res.data.requests?.find((r) => r.id === requestId);
-        if (updated) setSelectedRequest(updated);
+      if (signedDoc) {
+        setRequests((prev) =>
+          prev.map((r) =>
+            r.id === requestId
+              ? {
+                  ...r,
+                  signedLetterFileName:
+                    signedDoc.fileName ?? r.signedLetterFileName,
+                  signedLetterFileUrl:
+                    signedDoc.dataUrl ?? r.signedLetterFileUrl,
+                  adminSignatureUrl:
+                    signedDoc.signatureOverlayUrl ?? r.adminSignatureUrl,
+                }
+              : r
+          )
+        );
+        setSelectedRequest((curr) =>
+          curr && curr.id === requestId
+            ? {
+                ...curr,
+                signedLetterFileName:
+                  signedDoc.fileName ?? curr.signedLetterFileName,
+                signedLetterFileUrl:
+                  signedDoc.dataUrl ?? curr.signedLetterFileUrl,
+                adminSignatureUrl:
+                  signedDoc.signatureOverlayUrl ?? curr.adminSignatureUrl,
+              }
+            : curr
+        );
+        if (signedDoc.dataUrl) {
+          const nextSignedUrl = signedDoc.dataUrl;
+          setPreviewModal((curr) =>
+            curr && curr.requestId === requestId
+              ? {
+                  ...curr,
+                  url: nextSignedUrl,
+                  isImage: nextSignedUrl.startsWith("data:image/"),
+                  fileName: signedDoc.fileName ?? curr.fileName,
+                }
+              : curr
+          );
+        }
       }
       setNotice({
         type: "success",
