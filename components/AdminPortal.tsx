@@ -189,8 +189,13 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
   >([]);
   const [auditSearch, setAuditSearch] = useState("");
   const [auditCategoryFilter, setAuditCategoryFilter] = useState<"All" | AuditLogCategory>("All");
-  const [graphMode, setGraphMode] = useState<"weekly" | "category" | "repair">("weekly");
+  const [graphMode, setGraphMode] = useState<
+    "weekly" | "history" | "category" | "repair"
+  >("weekly");
   const [selectedChartDate, setSelectedChartDate] = useState<string | null>(null);
+  const [selectedHistoryYear, setSelectedHistoryYear] = useState<string | null>(
+    null
+  );
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -202,6 +207,7 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
   const [reqSearch, setReqSearch] = useState("");
   const [reqStatusFilter, setReqStatusFilter] = useState<"All" | RequestStatus>("All");
   const [reqTypeFilter, setReqTypeFilter] = useState<"All" | "Borrow" | "Reserve" | "Request">("All");
+  const [reqYearFilter, setReqYearFilter] = useState<string>("All");
   const [borrowedSearch, setBorrowedSearch] = useState("");
   const [borrowedScopeFilter, setBorrowedScopeFilter] = useState<"All" | "Equipment" | "Facilities">("All");
 
@@ -1069,6 +1075,52 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
     return days;
   }, [requests]);
 
+  const threeYearChartData = useMemo(() => {
+    const nowYear = new Date().getFullYear();
+    const years: {
+      year: string;
+      label: string;
+      count: number;
+      returned: number;
+      approved: number;
+      declined: number;
+      pending: number;
+      items: EquipmentRequestItem[];
+    }[] = [];
+
+    for (let y = nowYear - 3; y <= nowYear; y++) {
+      const yearStr = String(y);
+      const matching = requests.filter((r) => {
+        const reqYear = (r.startDate || r.createdAt || "").slice(0, 4);
+        return reqYear === yearStr;
+      });
+      years.push({
+        year: yearStr,
+        label: y === nowYear ? `${yearStr} (Now)` : yearStr,
+        count: matching.length,
+        returned: matching.filter((r) => r.status === "Returned").length,
+        approved: matching.filter((r) => r.status === "Approved").length,
+        declined: matching.filter((r) => r.status === "Declined").length,
+        pending: matching.filter((r) => r.status === "Pending").length,
+        items: matching,
+      });
+    }
+    return years;
+  }, [requests]);
+
+  const requestYearOptions = useMemo(() => {
+    const nowYear = new Date().getFullYear();
+    const years = new Set<string>();
+    for (let y = nowYear - 3; y <= nowYear; y++) {
+      years.add(String(y));
+    }
+    for (const r of requests) {
+      const y = (r.startDate || r.createdAt || "").slice(0, 4);
+      if (/^\d{4}$/.test(y)) years.add(y);
+    }
+    return Array.from(years).sort((a, b) => b.localeCompare(a));
+  }, [requests]);
+
   const filteredAuditLogs = useMemo(() => {
     const q = auditSearch.trim().toLowerCase();
     return auditLogs.filter((log) => {
@@ -1109,6 +1161,10 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
       if (reqStatusFilter !== "All" && r.status !== reqStatusFilter)
         return false;
       if (reqTypeFilter !== "All" && r.type !== reqTypeFilter) return false;
+      if (reqYearFilter !== "All") {
+        const reqYear = (r.startDate || r.createdAt || "").slice(0, 4);
+        if (reqYear !== reqYearFilter) return false;
+      }
       if (!q) return true;
       return (
         r.requestCode.toLowerCase().includes(q) ||
@@ -1118,7 +1174,58 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
         r.category.toLowerCase().includes(q)
       );
     });
-  }, [requests, reqSearch, reqStatusFilter, reqTypeFilter]);
+  }, [requests, reqSearch, reqStatusFilter, reqTypeFilter, reqYearFilter]);
+
+  function exportFilteredRequestsCsv() {
+    const escapeCsv = (val: string | undefined | null) => {
+      const str = String(val ?? "");
+      return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+    const headers = [
+      "Request Code",
+      "Borrower",
+      "Email",
+      "Type",
+      "Equipment / Facility",
+      "Category",
+      "Location",
+      "Start Date",
+      "Due Date",
+      "Pickup Time",
+      "Due Time",
+      "Status",
+      "Reason",
+      "Created At",
+    ];
+    const rows = filteredRequests.map((r) =>
+      [
+        r.requestCode,
+        r.borrowerName,
+        r.email,
+        r.type,
+        r.equipmentName,
+        r.category,
+        r.storageLocation,
+        r.startDate,
+        r.dueDate,
+        r.pickupTime ?? "",
+        r.dueTime ?? "",
+        r.status,
+        r.reason ?? "",
+        r.createdAt,
+      ]
+        .map(escapeCsv)
+        .join(",")
+    );
+    const csv = [headers.join(","), ...rows].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `jdjs-requests-${reqYearFilter === "All" ? "3yr-dataset" : reqYearFilter}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   const filteredEquipment = useMemo(() => {
     const q = invSearch.trim().toLowerCase();
@@ -1677,6 +1784,10 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                       1,
                       ...weeklyChartData.map((d) => d.count)
                     );
+                    const maxThreeYear = Math.max(
+                      1,
+                      ...threeYearChartData.map((d) => d.count)
+                    );
                     const maxCategory = Math.max(
                       1,
                       ...stats.categoryBreakdown.map((c) => c.totalUnits)
@@ -1711,12 +1822,14 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                               <h3 className="text-sm font-bold text-slate-900">
                                 {graphMode === "weekly"
                                   ? "7-Day Borrow & Facility Activity"
+                                  : graphMode === "history"
+                                  ? "3-Year Dataset (3 Years Ago to Now)"
                                   : graphMode === "category"
                                   ? "Inventory Units by Category"
                                   : "Needs Repair & Maintenance by Category"}
                               </h3>
                             </div>
-                            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1 text-[11px] font-semibold">
+                            <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-slate-50 p-1 text-[11px] font-semibold">
                               <button
                                 type="button"
                                 onClick={() => setGraphMode("weekly")}
@@ -1727,6 +1840,17 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                 }`}
                               >
                                 7-Day Trend
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setGraphMode("history")}
+                                className={`cursor-pointer rounded-lg px-2.5 py-1 transition ${
+                                  graphMode === "history"
+                                    ? "bg-[#111c2d] text-[#dca03a] shadow-xs"
+                                    : "text-slate-600 hover:text-slate-900"
+                                }`}
+                              >
+                                3-Year Dataset
                               </button>
                               <button
                                 type="button"
@@ -1884,6 +2008,160 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                     {stats.approvedCount}
                                   </strong>
                                 </span>
+                              </div>
+                            </div>
+                          ) : graphMode === "history" ? (
+                            <div className="mt-2">
+                              <div className="flex h-48 items-end justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/60 px-4 pt-6 pb-3 sm:px-6">
+                                {threeYearChartData.map((bar) => {
+                                  const heightPct =
+                                    bar.count > 0
+                                      ? Math.max(
+                                          14,
+                                          Math.round(
+                                            (bar.count / maxThreeYear) * 100
+                                          )
+                                        )
+                                      : 6;
+                                  const isSelected =
+                                    selectedHistoryYear === bar.year;
+                                  return (
+                                    <button
+                                      key={bar.year}
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedHistoryYear((prev) =>
+                                          prev === bar.year ? null : bar.year
+                                        )
+                                      }
+                                      title={`${bar.year}: ${bar.count} request(s)`}
+                                      className={`group relative flex h-full flex-1 cursor-pointer flex-col items-center justify-end gap-1 rounded-xl px-2 py-1 transition ${
+                                        isSelected
+                                          ? "bg-[#fef7e6] ring-2 ring-[#dca03a]"
+                                          : "hover:bg-white/80"
+                                      }`}
+                                    >
+                                      <span className="text-[11px] font-bold text-slate-800">
+                                        {bar.count}
+                                      </span>
+                                      <div className="flex h-28 w-full max-w-[46px] items-end justify-center rounded-t-lg bg-slate-200/60 p-0.5">
+                                        <div
+                                          style={{ height: `${heightPct}%` }}
+                                          className={`w-full rounded-md transition-all duration-300 ${
+                                            bar.count > 0
+                                              ? "bg-gradient-to-t from-[#111c2d] to-[#dca03a] group-hover:brightness-110"
+                                              : "bg-slate-300/70"
+                                          }`}
+                                        />
+                                      </div>
+                                      <span className="text-xs font-bold text-slate-800">
+                                        {bar.label}
+                                      </span>
+                                      <span className="text-[10px] font-medium text-slate-500">
+                                        {bar.returned} ret · {bar.declined} dec
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+
+                              {(() => {
+                                const activeYear = selectedHistoryYear
+                                  ? threeYearChartData.find(
+                                      (d) => d.year === selectedHistoryYear
+                                    )
+                                  : null;
+                                if (!activeYear) return null;
+                                return (
+                                  <div className="mt-3 rounded-xl border border-[#dca03a]/40 bg-[#fef7e6]/45 p-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+                                      <p className="text-xs font-bold text-slate-900">
+                                        {activeYear.year} Dataset ({activeYear.count}{" "}
+                                        {activeYear.count === 1
+                                          ? "request"
+                                          : "requests"}
+                                        )
+                                      </p>
+                                      <div className="flex items-center gap-3">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setReqYearFilter(activeYear.year);
+                                            setReqStatusFilter("All");
+                                            setView("requests");
+                                          }}
+                                          className="cursor-pointer text-[11px] font-bold text-[#b57917] hover:underline"
+                                        >
+                                          View all in Borrow Requests &rarr;
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setSelectedHistoryYear(null)
+                                          }
+                                          className="cursor-pointer text-[11px] font-semibold text-slate-500 hover:text-slate-900"
+                                        >
+                                          Close
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {activeYear.items.length === 0 ? (
+                                      <p className="text-[11px] text-slate-500">
+                                        No borrow or facility requests recorded in{" "}
+                                        {activeYear.year}.
+                                      </p>
+                                    ) : (
+                                      <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                                        {activeYear.items.slice(0, 12).map((r) => (
+                                          <button
+                                            key={r.id}
+                                            type="button"
+                                            onClick={() => setSelectedRequest(r)}
+                                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-xs transition hover:border-[#dca03a]"
+                                          >
+                                            <div className="min-w-0">
+                                              <span className="font-mono font-bold text-[#b57917]">
+                                                {r.requestCode}
+                                              </span>{" "}
+                                              <span className="font-semibold text-slate-900">
+                                                {r.equipmentName}
+                                              </span>{" "}
+                                              <span className="text-[11px] text-slate-500">
+                                                &middot; {r.borrowerName} ({r.startDate})
+                                              </span>
+                                            </div>
+                                            <span
+                                              className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClass(
+                                                r.status
+                                              )}`}
+                                            >
+                                              {r.status}
+                                            </span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+
+                              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                                <span>
+                                  3-year records loaded:{" "}
+                                  <strong className="text-slate-800">
+                                    {threeYearChartData.reduce(
+                                      (acc, y) => acc + y.count,
+                                      0
+                                    )}
+                                  </strong>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={exportFilteredRequestsCsv}
+                                  className="cursor-pointer font-semibold text-[#b57917] hover:underline"
+                                >
+                                  Export CSV Dataset
+                                </button>
                               </div>
                             </div>
                           ) : graphMode === "category" ? (
@@ -2693,6 +2971,26 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                         <option value="Reserve">Reserve</option>
                         <option value="Request">Facility Request</option>
                       </select>
+                      <select
+                        value={reqYearFilter}
+                        onChange={(e) => setReqYearFilter(e.target.value)}
+                        aria-label="Filter by year"
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 outline-none"
+                      >
+                        <option value="All">All Years (3-Yr)</option>
+                        {requestYearOptions.map((yr) => (
+                          <option key={yr} value={yr}>
+                            {yr}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={exportFilteredRequestsCsv}
+                        className="cursor-pointer rounded-lg border border-[#dca03a]/60 bg-[#fef7e6] px-2.5 py-1.5 text-xs font-semibold text-[#b57917] transition hover:bg-[#dca03a] hover:text-[#141926]"
+                      >
+                        Export CSV
+                      </button>
                     </div>
                   </div>
 
