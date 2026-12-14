@@ -2840,12 +2840,18 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                               <button
                                 type="button"
                                 disabled={busyId === req.id}
-                                onClick={() =>
-                                  handleUpdateRequestStatus(req.id, "Returned")
-                                }
-                                className="shrink-0 cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-[11px] font-semibold text-sky-700 transition hover:bg-sky-100 disabled:opacity-50"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleUpdateRequestStatus(
+                                    req.id,
+                                    "Returned"
+                                  );
+                                }}
+                                className="shrink-0 cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-[11px] font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
                               >
-                                Mark as Returned
+                                {busyId === req.id
+                                  ? "Returning..."
+                                  : "Mark as Returned"}
                               </button>
                             </div>
                           ))}
@@ -3150,12 +3156,18 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                               <button
                                 type="button"
                                 disabled={busyId === req.id}
-                                onClick={() =>
-                                  handleUpdateRequestStatus(req.id, "Returned")
-                                }
-                                className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:opacity-50"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleUpdateRequestStatus(
+                                    req.id,
+                                    "Returned"
+                                  );
+                                }}
+                                className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
                               >
-                                Mark as Returned
+                                {busyId === req.id
+                                  ? "Returning..."
+                                  : "Mark as Returned"}
                               </button>
                             )}
                           </div>
@@ -3339,12 +3351,18 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                                 <button
                                   type="button"
                                   disabled={busyId === req.id}
-                                  onClick={() =>
-                                    handleUpdateRequestStatus(req.id, "Returned")
-                                  }
-                                  className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:opacity-50"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleUpdateRequestStatus(
+                                      req.id,
+                                      "Returned"
+                                    );
+                                  }}
+                                  className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                  Mark as Returned
+                                  {busyId === req.id
+                                    ? "Returning..."
+                                    : "Mark as Returned"}
                                 </button>
                               </div>
                             </div>
@@ -4502,6 +4520,10 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                         originalFileName={
                           linkedReq.letterFileName || previewModal.fileName
                         }
+                        initialSaved={Boolean(
+                          linkedReq.signedLetterFileUrl ||
+                            linkedReq.adminSignatureUrl
+                        )}
                         onSaveSigned={async (fileName, dataUrl, isOverlay) => {
                           await handleUpdateRequestStatus(
                             linkedReq.id,
@@ -4989,6 +5011,10 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                         selectedRequest.signedLetterFileUrl || letterUrl
                       }
                       originalFileName={selectedRequest.letterFileName}
+                      initialSaved={Boolean(
+                        selectedRequest.signedLetterFileUrl ||
+                          selectedRequest.adminSignatureUrl
+                      )}
                       onDraftChange={(hasDraw, exportFn) => {
                         setHasDraftDrawing(hasDraw);
                         draftSignedExportRef.current = exportFn;
@@ -5162,9 +5188,11 @@ export default function AdminPortal({ admin, onSignOut, onSessionExpired }: Admi
                         );
                         setSelectedRequest(null);
                       }}
-                      className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50"
+                      className="cursor-pointer rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Mark as Returned
+                      {busyId === selectedRequest.id
+                        ? "Returning..."
+                        : "Mark as Returned"}
                     </button>
                   )}
                   <button

@@ -6,8 +6,13 @@ import { PDFDocument } from "pdf-lib";
 interface LetterAnnotatorProps {
   imageSrc?: string;
   originalFileName?: string;
-  onSaveSigned: (fileName: string, dataUrl: string, isOverlay?: boolean) => void;
+  onSaveSigned: (
+    fileName: string,
+    dataUrl: string,
+    isOverlay?: boolean
+  ) => void | Promise<void>;
   onDraftChange?: (hasDrawing: boolean, exportFn: () => string | null) => void;
+  initialSaved?: boolean;
 }
 
 const PEN_COLORS = [
@@ -21,6 +26,7 @@ export default function LetterAnnotator({
   originalFileName,
   onSaveSigned,
   onDraftChange,
+  initialSaved = false,
 }: LetterAnnotatorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseImageRef = useRef<HTMLImageElement | null>(null);
@@ -41,7 +47,12 @@ export default function LetterAnnotator({
   const [pdfPagePreviewUrl, setPdfPagePreviewUrl] = useState<string | null>(null);
   const [pdfPageAspect, setPdfPageAspect] = useState<number>(8.5 / 11);
   const [isEmbeddingPdf, setIsEmbeddingPdf] = useState(false);
+  const [isSavedDone, setIsSavedDone] = useState(initialSaved);
   const pdfBytesRef = useRef<Uint8Array | null>(null);
+
+  useEffect(() => {
+    setIsSavedDone(initialSaved);
+  }, [initialSaved]);
 
   const isPdf = Boolean(
     (imageSrc && imageSrc.startsWith("data:application/pdf")) ||
@@ -227,6 +238,7 @@ export default function LetterAnnotator({
     if (!activeStrokeRef.current) return;
     strokesRef.current.push(activeStrokeRef.current);
     activeStrokeRef.current = null;
+    setIsSavedDone(false);
     notifyDraft(strokesRef.current.length > 0);
     redrawCanvas();
   }
@@ -234,6 +246,7 @@ export default function LetterAnnotator({
   function handleUndo() {
     if (strokesRef.current.length === 0) return;
     strokesRef.current.pop();
+    setIsSavedDone(false);
     notifyDraft(strokesRef.current.length > 0);
     redrawCanvas();
   }
@@ -241,21 +254,23 @@ export default function LetterAnnotator({
   function handleClear() {
     strokesRef.current = [];
     activeStrokeRef.current = null;
+    setIsSavedDone(false);
     notifyDraft(false);
     redrawCanvas();
   }
 
   async function handleSave() {
-    if (!canvasRef.current || !hasDrawing || isEmbeddingPdf) return;
+    if (!canvasRef.current || !hasDrawing || isEmbeddingPdf || isSavedDone) return;
+    setIsSavedDone(true);
+    setIsEmbeddingPdf(true);
     redrawCanvas();
     const baseName = (originalFileName || "request-letter").replace(
       /\.[^.]+$/,
       ""
     );
 
-    if (isPdf && pdfBytesRef.current) {
-      setIsEmbeddingPdf(true);
-      try {
+    try {
+      if (isPdf && pdfBytesRef.current) {
         const pdfDoc = await PDFDocument.load(pdfBytesRef.current);
         const pageIdx = Math.min(
           Math.max(0, selectedPage - 1),
@@ -277,18 +292,18 @@ export default function LetterAnnotator({
           binary += String.fromCharCode(signedBytes[i]);
         }
         const signedPdfDataUrl = `data:application/pdf;base64,${btoa(binary)}`;
-        onSaveSigned(`signed-${baseName}.pdf`, signedPdfDataUrl, false);
+        await onSaveSigned(`signed-${baseName}.pdf`, signedPdfDataUrl, false);
         return;
-      } finally {
-        setIsEmbeddingPdf(false);
       }
-    }
 
-    onSaveSigned(
-      `signed-${baseName}.png`,
-      canvasRef.current.toDataURL("image/png"),
-      isPdf
-    );
+      await onSaveSigned(
+        `signed-${baseName}.png`,
+        canvasRef.current.toDataURL("image/png"),
+        isPdf
+      );
+    } finally {
+      setIsEmbeddingPdf(false);
+    }
   }
 
   return (
@@ -368,11 +383,11 @@ export default function LetterAnnotator({
           </button>
           <button
             type="button"
-            disabled={!hasDrawing || isEmbeddingPdf}
+            disabled={!hasDrawing || isEmbeddingPdf || isSavedDone}
             onClick={handleSave}
-            className="cursor-pointer rounded-lg bg-[#111c2d] px-3.5 py-1 text-[11px] font-bold text-[#dca03a] hover:bg-[#1b2b44] disabled:cursor-not-allowed disabled:opacity-40"
+            className="cursor-pointer rounded-lg bg-[#111c2d] px-3.5 py-1 text-[11px] font-bold text-[#dca03a] hover:bg-[#1b2b44] disabled:pointer-events-none disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 disabled:opacity-70"
           >
-            {isEmbeddingPdf ? "Saving..." : "✓ Done"}
+            {isEmbeddingPdf ? "Saving..." : isSavedDone ? "✓ Saved" : "✓ Done"}
           </button>
         </div>
       </div>
