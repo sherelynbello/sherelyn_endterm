@@ -3628,21 +3628,15 @@ export default function UniversityPortal({
                             onChange={(e) => {
                               const nextStart = e.target.value;
                               const today = getTodayIsoLocal();
+                              setBorrowDate(nextStart);
+                              requestKeyRef.current = null;
                               if (nextStart && nextStart < today) {
-                                const fallback = getDefaultScheduleForDate(today);
-                                setBorrowDate(fallback.startDate);
-                                setPickupTime(fallback.pickupTime);
-                                if (!dueDate || dueDate <= today) {
-                                  setDueDate(fallback.dueDate);
-                                  setDueTime(fallback.dueTime);
-                                }
                                 setRequestErrors((prev) => ({
                                   ...prev,
                                   startDate: "Past dates cannot be selected.",
                                 }));
                                 return;
                               }
-                              setBorrowDate(nextStart);
                               let effectiveDueDate = dueDate;
                               if (dueDate && nextStart && dueDate < nextStart) {
                                 effectiveDueDate = nextStart;
@@ -3670,7 +3664,6 @@ export default function UniversityPortal({
                                 pickupTime: "",
                                 dueTime: "",
                               }));
-                              requestKeyRef.current = null;
                             }}
                             aria-invalid={Boolean(requestErrors.startDate)}
                             className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
@@ -3792,8 +3785,9 @@ export default function UniversityPortal({
                             onChange={(e) => {
                               const nextDueDate = e.target.value;
                               const minDate = borrowDate || getTodayIsoLocal();
+                              setDueDate(nextDueDate);
+                              requestKeyRef.current = null;
                               if (nextDueDate && nextDueDate < minDate) {
-                                setDueDate(minDate);
                                 setRequestErrors((prev) => ({
                                   ...prev,
                                   dueDate:
@@ -3803,7 +3797,6 @@ export default function UniversityPortal({
                                 }));
                                 return;
                               }
-                              setDueDate(nextDueDate);
                               const startMins = parseHmToMinutes(pickupTime);
                               const endMins = parseHmToMinutes(dueTime);
                               if (
@@ -3827,7 +3820,6 @@ export default function UniversityPortal({
                                 dueDate: "",
                                 dueTime: "",
                               }));
-                              requestKeyRef.current = null;
                             }}
                             aria-invalid={Boolean(requestErrors.dueDate)}
                             className={`w-full rounded-xl border px-3.5 py-2.5 text-sm text-slate-800 focus:outline-none ${
